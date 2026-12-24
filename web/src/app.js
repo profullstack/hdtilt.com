@@ -1654,6 +1654,7 @@ function openSetup(first = true) {
   sheet.innerHTML = `<div class="card">
     <h1><img src="/icon.svg" alt="">hdtilt</h1>
     <p class="sub">${first ? 'Add your playlist to start watching. hdtilt is a player: it comes with no channels.' : 'Add a playlist'}</p>
+    <p class="sub">No playlist yet? <a href="https://ch4nnels.com" target="_blank" rel="noopener">Compare IPTV services on ch4nnels.com</a></p>
     <div class="tabs" role="tablist"><button class="on" data-tab="m3u">M3U playlist</button><button data-tab="xtream">Xtream Codes</button><button data-tab="file">File</button></div>
     <form id="addf">
       <label for="f-name">Name</label><input class="field" id="f-name" placeholder="My TV" value="${S.playlists.length ? '' : 'My TV'}">
