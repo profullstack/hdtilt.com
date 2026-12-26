@@ -11,6 +11,9 @@ import { footerHtml } from '@profullstack/footer';
 
 const RING_OPTIONS = { site: 'https://hdtilt.com/' };
 const RING_REGION = /<!--pfs-footer-->[\s\S]*?<!--\/pfs-footer-->/;
+// The template's scrolling strip of badges and launch directories (footer 0.8+)
+// is left out: under a player's sheets it is in the way.
+const STRIP = /<nav\b[^>]*\bclass="pfs-footer__strip"[^>]*>[\s\S]*?<\/nav>/g;
 const URL_ = 'https://pit.world/snippets/footer.html?site=hdtilt.com';
 const TTL = 60 * 60 * 1000;
 const REGION = /<!--pit-footer-->[\s\S]*?<!--\/pit-footer-->/;
@@ -40,10 +43,15 @@ function refresh() {
 }
 
 /** @param {string} html */
+export function withoutStrip(html) {
+  return html.replace(STRIP, '');
+}
+
+/** @param {string} html */
 export async function withFooter(html) {
   if (RING_REGION.test(html)) {
     try {
-      const ring = await footerHtml(RING_OPTIONS);
+      const ring = withoutStrip(await footerHtml(RING_OPTIONS));
       html = html.replace(RING_REGION, () => `<!--pfs-footer-->${ring}<!--/pfs-footer-->`);
     } catch {
       // Leave the markers empty.
