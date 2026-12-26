@@ -54,6 +54,15 @@ export const PARTNER_CLIENTS = {
   'b1dz-web': { name: 'b1dz terminal', redirectUris: ['https://b1dz.com/api/tv/callback'] },
   // `b1dz tv` in a real terminal: plays the same channels in mpv.
   'b1dz-cli': { name: 'b1dz CLI', redirectUris: ['http://127.0.0.1/callback'] },
+  // The Profullstack streaming sites pull a reader's hdtilt library as their own
+  // playlists, so a provider line is added once here and mirrored everywhere.
+  // PUBLIC clients (code + PKCE, no secret): the redirect URI is locked to the
+  // site's domain and the site exchanges the code with its PKCE verifier. They
+  // read /api/library with the ht_at_ bearer; they never write it. Keep each id
+  // and its /oauth/hdtilt/callback path in step with that site's Connect flow.
+  'tipoffwatch-web': { name: 'TipoffWatch', redirectUris: ['https://tipoffwatch.com/oauth/hdtilt/callback'] },
+  'genrewatch-web': { name: 'GenreWatch', redirectUris: ['https://genrewatch.com/oauth/hdtilt/callback'] },
+  'watchnews-web': { name: 'WatchNews', redirectUris: ['https://watchnews.now/oauth/hdtilt/callback'] },
 };
 
 /** What the consent screen says each client will do, and how to disconnect it. */
