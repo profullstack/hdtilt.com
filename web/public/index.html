@@ -15,6 +15,36 @@
 <script data-site="57f70d8d-51ae-44f6-8259-784027eb0f99" src="https://crawlproof.com/stats.js" async></script>
 </head>
 <body>
+<!-- 4K Media promo: a thin, dismissible top bar (ch4nnels.com/p/4kmedia).
+     Hidden by default; the inline script below reveals it unless dismissed.
+     No CSP on this server, so a tiny fail-safe inline handler is fine. -->
+<aside id="promo-4k" class="promo-4k" hidden>
+  <a class="promo-4k-link" href="https://ch4nnels.com/p/4kmedia" target="_blank" rel="noopener sponsored">
+    <span class="promo-4k-text">Watch everything in 4K — premium IPTV from 4K Media. Use code <strong>GEORGE10</strong></span>
+    <span class="promo-4k-cta">Get it →</span>
+  </a>
+  <button type="button" id="promo-4k-close" class="promo-4k-close" aria-label="Dismiss this offer">×</button>
+</aside>
+<script>
+(() => {
+  try {
+    const KEY = 'promo-4kmedia-dismissed';
+    const el = document.getElementById('promo-4k');
+    if (!el) return;
+    if (localStorage.getItem(KEY) === '1') return;
+    el.hidden = false;
+    const btn = document.getElementById('promo-4k-close');
+    if (btn) {
+      btn.addEventListener('click', () => {
+        try {
+          localStorage.setItem(KEY, '1');
+        } catch {}
+        el.hidden = true;
+      });
+    }
+  } catch {}
+})();
+</script>
 <div id="app">
   <video id="video" playsinline autoplay></video>
   <div id="stage-msg" class="stage-msg" hidden></div>
