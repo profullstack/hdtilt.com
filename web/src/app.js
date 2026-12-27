@@ -1960,13 +1960,14 @@ function openSetup(first = true, edit = null) {
   const sheet = $('sheet');
   sheet.hidden = false;
   const src = edit?.source || {};
-  let tab = { xtream: 'xtream', text: 'file' }[src.type] || 'm3u';
+  const isFile = src.type === 'text' || Boolean(src.file);
+  let tab = isFile ? 'file' : src.type === 'xtream' ? 'xtream' : 'm3u';
   const verb = edit ? 'Save' : 'Add playlist';
   const tabs = { m3u: 'M3U playlist', xtream: 'Xtream Codes', file: 'File' };
   const where = !api.serverInfo.public
     ? 'Running locally: nothing leaves this machine.'
     : account.current()
-      ? 'Your playlists are stored encrypted in your account and are there wherever you sign in. A file is kept on this device only.'
+      ? 'Your playlists are stored encrypted in your account and are there wherever you sign in. An M3U file goes there too.'
       : 'Your playlist and login are kept in this browser only.';
   sheet.innerHTML = `<div class="card">
     <h1><img src="/icon.svg" alt="">${edit ? 'Edit playlist' : 'hdtilt'}</h1>
@@ -1981,13 +1982,13 @@ function openSetup(first = true, edit = null) {
       .join('')}</div>
     <form id="addf">
       <label for="f-name">Name</label><input class="field" id="f-name" placeholder="My TV" value="${esc(edit ? edit.name : S.playlists.length ? '' : 'My TV')}">
-      <div data-pane="m3u"><label for="f-url">Playlist URL</label><input class="field" id="f-url" inputmode="url" placeholder="https://provider.example/playlist.m3u" value="${esc(src.url)}"></div>
+      <div data-pane="m3u"><label for="f-url">Playlist URL</label><input class="field" id="f-url" inputmode="url" placeholder="https://provider.example/playlist.m3u" value="${esc(isFile ? '' : src.url)}"></div>
       <div data-pane="xtream">
         <label for="f-server">Server</label><input class="field" id="f-server" inputmode="url" placeholder="http://provider.example:8080" value="${esc(src.server)}">
         <label for="f-user">Username</label><input class="field" id="f-user" autocomplete="off" value="${esc(src.username)}">
         <label for="f-pass">Password</label><input class="field" id="f-pass" type="password" autocomplete="off" value="${esc(src.password)}">
       </div>
-      <div data-pane="file"><label for="f-file">M3U file${src.type === 'text' ? ' (leave empty to keep the one you have)' : ''}</label><input class="field" id="f-file" type="file" accept=".m3u,.m3u8,audio/x-mpegurl,application/vnd.apple.mpegurl,text/plain"></div>
+      <div data-pane="file"><label for="f-file">M3U file${isFile ? ` (leave empty to keep ${src.file ? esc(src.file) : 'the one you have'})` : ''}</label><input class="field" id="f-file" type="file" accept=".m3u,.m3u8,audio/x-mpegurl,application/vnd.apple.mpegurl,text/plain"></div>
       <label for="f-epg">TV guide URL (XMLTV, optional)</label><input class="field" id="f-epg" inputmode="url" placeholder="Read from the playlist when it names one" value="${esc(src.epg)}">
       <div class="err" id="f-err" role="alert"></div>
       <div class="actions"><button class="btn primary" type="submit">${verb}</button><button class="btn" type="button" id="f-anyway" hidden>Save it anyway</button>${first ? '' : '<button class="btn" type="button" id="f-cancel">Cancel</button>'}</div>
@@ -2026,8 +2027,9 @@ function openSetup(first = true, edit = null) {
         throw new Error('Server, username and password are all needed');
     } else {
       const file = $('f-file').files[0];
-      if (!file && src.type !== 'text') throw new Error('Choose a file');
-      source = { type: 'text', text: file ? await file.text() : src.text };
+      if (!file && !isFile) throw new Error('Choose a file');
+      source = file ? { type: 'text', text: await file.text(), file: file.name } : { ...src };
+      delete source.epg;
     }
     if (epg) source.epg = epg;
     return source;
@@ -2051,8 +2053,10 @@ function openSetup(first = true, edit = null) {
         btn.disabled = true;
         btn.textContent = 'Loading channels…';
         loading = true;
-        if (source.type === 'text') await loadLocalFile(pl);
-        else await loadFresh(pl);
+        if (source.type === 'text') {
+          await loadLocalFile(pl);
+          if (keepsFiles()) pl.source = await fileToAccount(source);
+        } else await loadFresh(pl);
         loading = false;
       } else if (moved) {
         // Kept although it did not load: nothing of the old address stays.
@@ -2105,7 +2109,16 @@ const savePlaylists = () =>
     S.playlists.filter((p) => p.source.type !== 'saved'),
   );
 
-/** A file is parsed in the browser; it never needs the server. */
+/** Signed in to a server that has accounts: files go there, like everything else. */
+const keepsFiles = () => Boolean(api.serverInfo.accounts && account.current());
+
+/** Move a file into the account: from here on it is an M3U at an address of its own. */
+async function fileToAccount(source) {
+  const next = { type: 'm3u', url: await account.storeFile(source.text), file: source.file || 'playlist.m3u' };
+  if (source.epg) next.epg = source.epg;
+  return next;
+}
+
 async function loadLocalFile(pl) {
   const { channelsFromM3u } = await import('../../src/core/sources.js');
   const { channels, epgUrl } = await channelsFromM3u(pl.source.text);
@@ -2136,10 +2149,12 @@ function paintSaved() {
 function playlistFacts(p) {
   if (S.trouble.has(p.id)) return `<span class="bad">Did not load: ${esc(S.trouble.get(p.id))}</span>`;
   const set = S.sets.get(p.id);
-  const kind = { saved: 'this computer', text: 'file, this device only', xtream: 'Xtream', m3u: 'M3U' }[p.source.type];
-  let host = '';
+  const kind = { saved: 'this computer', text: 'File, on this device only', xtream: 'Xtream', m3u: 'M3U' }[
+    p.source.type
+  ];
+  let host = p.source.file || '';
   try {
-    host = new URL(p.source.url || p.source.server).hostname;
+    host ||= new URL(p.source.url || p.source.server).hostname;
   } catch {}
   const acct = set?.data.account;
   return [
@@ -2163,7 +2178,7 @@ function openSettings({ keep = false } = {}) {
     .map(
       (p) => `<div class="pl" data-id="${esc(p.id)}">
       <div class="pl-text"><span class="nm">${esc(p.name)}</span><span class="ty">${playlistFacts(p)}</span></div>
-      <div class="pl-acts"><button class="btn" data-a="use">Watch</button>${p.source.type === 'saved' ? '' : '<button class="btn" data-a="edit">Edit</button>'}<button class="btn" data-a="refresh">Refresh</button>${p.source.type === 'saved' ? '' : '<button class="btn" data-a="remove">Remove</button>'}</div></div>`,
+      <div class="pl-acts"><button class="btn" data-a="use">Watch</button>${p.source.type === 'saved' ? '' : '<button class="btn" data-a="edit">Edit</button>'}${p.source.type === 'text' ? (keepsFiles() ? '<button class="btn" data-a="store">Store in account</button>' : '') : '<button class="btn" data-a="refresh">Refresh</button>'}${p.source.type === 'saved' ? '' : '<button class="btn" data-a="remove">Remove</button>'}</div></div>`,
     )
     .join('');
   if (keep) {
@@ -2219,12 +2234,26 @@ async function playlistAction(pl, b) {
     if (S.sets.has(pl.id)) go(watchPath(), { replace: true });
     return;
   }
+  if (act === 'store') {
+    // A file from before files could be stored: moved only when its owner says so.
+    b.dataset.busy = '1';
+    b.textContent = 'Storing…';
+    try {
+      const source = await fileToAccount(pl.source);
+      delete b.dataset.busy;
+      await keepPlaylist({ ...pl, source }, true);
+    } catch (e) {
+      delete b.dataset.busy;
+      toast(`${pl.name}: ${e.message}`);
+      if (onSettings()) openSettings({ keep: true });
+    }
+    return;
+  }
   if (act === 'refresh') {
     b.dataset.busy = '1';
     b.textContent = '…';
     let why = '';
     try {
-      if (pl.source.type === 'text') throw new Error('Edit it and choose the file again to refresh it');
       await loadFresh(pl);
     } catch (e) {
       why = e.message || String(e);
@@ -2951,7 +2980,8 @@ async function handleRoute() {
 
 /** What the account stores, gathered from this device's copy. */
 async function collectLibrary() {
-  // A file is too big for the account, and the CLI's own list is not ours to send.
+  // A file not in the account stays here until its owner stores it, and the
+  // CLI's own list is not ours to send.
   const playlists = S.playlists.filter((p) => p.source.type !== 'saved' && p.source.type !== 'text');
   const lib = { favorites: {}, pins: {}, recent: {} };
   for (const p of playlists) {

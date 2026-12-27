@@ -23,7 +23,7 @@
 <h2>What we keep</h2>
 <ul>
   <li><strong>Your account:</strong> username, email address, name and any profile fields you fill in, and a hash of your password (or your CoinPay account id if you sign in with CoinPay).</li>
-  <li><strong>Your library:</strong> the playlists you add (which can include your provider login), your favorites and recent channels, so they follow you to every device. The library is sealed with a key derived from a passphrase only you know; our server holds that key in memory only while your vault is unlocked.</li>
+  <li><strong>Your library:</strong> the playlists you add (which can include your provider login), your favorites and recent channels, so they follow you to every device. The library is encrypted on our server and opened when you sign in. If you set up a key vault, it is sealed with a passphrase only you know instead, and our server holds that key in memory only while your vault is unlocked. An M3U file you add is stored encrypted, and deleted within a week or so of removing its playlist, the next time your library is saved.</li>
   <li><strong>Sign-in records:</strong> tokens for the devices you connect (for example a TV you linked at hdtilt.com/link). Sign out or revoke a device to delete them.</li>
 </ul>
 
