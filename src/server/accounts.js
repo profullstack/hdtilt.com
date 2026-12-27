@@ -63,6 +63,9 @@ export const PARTNER_CLIENTS = {
   'tipoffwatch-web': { name: 'TipoffWatch', redirectUris: ['https://tipoffwatch.com/oauth/hdtilt/callback'] },
   'genrewatch-web': { name: 'GenreWatch', redirectUris: ['https://genrewatch.com/oauth/hdtilt/callback'] },
   'watchnews-web': { name: 'WatchNews', redirectUris: ['https://watchnews.now/oauth/hdtilt/callback'] },
+  // bittorrented.com is a Next.js app, so its callback is an /api route, not
+  // /oauth like the hono siblings above.
+  'bittorrented-web': { name: 'BitTorrented', redirectUris: ['https://bittorrented.com/api/hdtilt/callback'] },
 };
 
 /** What the consent screen says each client will do, and how to disconnect it. */
