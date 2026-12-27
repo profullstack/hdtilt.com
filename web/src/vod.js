@@ -33,6 +33,7 @@ export const V = {
   local: null, // { movie: [], series: [] } for an M3U playlist
   seq: 0, // drops answers to questions no longer asked
   history: [], // what was watched: [{ item, pos, dur, at, show }]
+  histPl: null, // the playlist that history belongs to
 };
 
 /** The rail: two pseudo-categories, then the provider's. */
@@ -42,6 +43,7 @@ const hKey = (plId) => `vodhist:${plId}`;
 
 export async function loadHistory(plId) {
   V.history = plId ? await store.get(hKey(plId), []) : [];
+  V.histPl = plId;
 }
 
 /** How far into a title someone got, 0..1, or 0. */
@@ -67,8 +69,11 @@ export async function remember(plId, item, pos, dur, show = null) {
   if (item.season != null) Object.assign(slim, { season: item.season, episode: item.episode });
   const entry = { item: slim, pos: Math.floor(pos || 0), dur: Math.floor(dur || 0), at: Date.now() };
   if (show) entry.show = { seriesId: show.seriesId, name: show.name, logo: show.logo, tmdbId: show.tmdbId };
-  V.history = [entry, ...V.history.filter((x) => x.item.id !== item.id)].slice(0, 60);
-  await store.set(hKey(plId), V.history);
+  // The film may belong to another playlist than the one being browsed.
+  const before = V.histPl === plId ? V.history : await store.get(hKey(plId), []);
+  const list = [entry, ...before.filter((x) => x.item.id !== item.id)].slice(0, 60);
+  if (V.histPl === plId) V.history = list;
+  await store.set(hKey(plId), list);
 }
 
 /** Continue watching: started, not finished, newest first. */

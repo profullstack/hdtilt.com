@@ -29,6 +29,7 @@ const esc = (s) =>
   );
 const hhmm = (t) => new Date(t).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
 const isTv = isTvBrowser(navigator.userAgent);
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 // On a TV the picture belongs on the whole screen, and reaching a small ⛶
 // button with a remote is a chore. Browsers only allow fullscreen from a
@@ -55,13 +56,16 @@ const FAV = '★ Favorites';
 const RECENT = '↺ Recent';
 const ALL = 'All channels';
 const CH_TTL = 12 * 3600_000;
+const EVERY = 'all';
 
 const S = {
   playlists: [], // [{ id, name, source }]
-  pl: null, // current playlist
-  data: null, // { channels, epgUrl, source, account }
-  live: [],
-  byId: new Map(),
+  pl: null, // the playlist Movies & Shows browses, and the first one loaded
+  sets: new Map(), // playlist id -> { data, live }, for every playlist loaded
+  trouble: new Map(), // playlist id -> why it did not load
+  scope: EVERY, // the playlist Live TV, Favorites, Recent and the guide show, or EVERY
+  live: [], // channels in scope
+  byId: new Map(), // every loaded channel, in scope or not
   groups: [],
   favs: new Set(),
   pins: [], // favorites moved to the top, first one on top
@@ -116,7 +120,8 @@ async function boot() {
   }
   // Signed in from before: make sure the stream proxy's cookie is fresh.
   if (account.current() && api.serverInfo.public) await account.renewMediaCookie();
-  account.attachSync(collectLibrary, mergeLibrary);
+  account.attachLibrary(collectLibrary, mergeLibrary);
+  account.onSaved(paintSaved);
   account.onChange(updateNavAccount);
   updateNavAccount();
   if (signInFirst()) {
@@ -124,67 +129,299 @@ async function boot() {
     if (await handleRoute()) return;
     return go(signInPath(), { replace: true });
   }
-  // A new device that is signed in starts with the account's playlists.
-  if (!S.playlists.length && account.current()) await account.syncNow().catch(() => {});
-  const cur = store.prefs.read('current', null);
-  const pl = S.playlists.find((p) => p.id === cur) || S.playlists[0];
-  if (account.current()) account.syncNow().catch(() => {});
+  // The account's copy is the real one: read it before choosing what to open.
+  // Not for long, though, when this device already knows some playlists.
+  if (account.current()) {
+    const read = account.refreshLibrary().catch(() => {});
+    await (S.playlists.length ? Promise.race([read, sleep(2500)]) : read);
+  }
+  S.scope = store.prefs.read('scope', EVERY);
+  if (!S.playlists.some((p) => p.id === S.scope)) S.scope = EVERY;
+  // A deep link to a channel plays that one rather than the last one watched.
+  const linked = /^\/watch\/([^/]+)/.exec(location.pathname)?.[1];
+  const channelId = linked ? decodeURIComponent(linked) : null;
+  let pl = S.playlists.find((p) => channelId?.startsWith(keyOf(p.id, ''))) || firstPlaylist();
+  // One this device has loaded before opens at once; a dead one must not hold it up.
+  if (pl && !(await store.get(`ch:${pl.id}`))) {
+    for (const p of S.playlists)
+      if (await store.get(`ch:${p.id}`)) {
+        pl = p;
+        break;
+      }
+  }
   // A playlist this device has never loaded can take a while (and a busy server
   // can drop it): the home screen shows that happening instead of a blank picture.
   if (pl && !(await store.get(`ch:${pl.id}`)) && !/^\/(account|settings|verify|reset|oauth)/.test(location.pathname)) {
     loadInBackground(pl);
     return go('/home', { replace: true });
   }
-  // A deep link to a channel plays that one rather than the last one watched.
-  const linked = /^\/watch\/([^/]+)/.exec(location.pathname)?.[1];
-  if (pl) await usePlaylist(pl, { channelId: linked ? decodeURIComponent(linked) : null });
+  if (pl) await usePlaylist(pl, { channelId });
   if (await handleRoute()) return;
   if (!pl && !/^\/(account|settings)/.test(location.pathname)) return go('/settings/add', { replace: true });
   render(location.pathname + location.search);
 }
 
+/* ------------------------------------------------------------- playlists */
+// Every playlist is loaded, one after another, and the picker (S.scope) says
+// which of them the lists show. Two providers can use the same channel id, so
+// in here a channel's id is `<playlist>!<its id>`; `rawId` is the provider's.
+// What is stored, and what the server is told, uses the provider's.
+
+const keyOf = (plId, id) => `${plId}!${id}`;
+const inScope = (key) => S.scope === EVERY || String(key).startsWith(keyOf(S.scope, ''));
+const dataOf = (ch) => S.sets.get(ch?.pl)?.data || null;
+const plName = (id) => S.playlists.find((p) => p.id === id)?.name || '';
+const favCount = () => [...S.favs].filter(inScope).length;
+/** The provider in small text; with a single playlist it would say nothing. */
+const provTag = (plId) => (S.playlists.length > 1 && plId ? `<span class="prov">${esc(plName(plId))}</span>` : '');
+
+/** The playlist to open first: the picked one, else the one last watched. */
+function firstPlaylist() {
+  const want = S.scope !== EVERY ? S.scope : store.prefs.read('current', null);
+  return S.playlists.find((p) => p.id === want) || S.playlists[0] || null;
+}
+
+/** Load one playlist, from this device if it was loaded lately. Throws what went wrong. */
+async function ensureSet(pl) {
+  if (S.sets.has(pl.id)) return;
+  const cached = await store.get(`ch:${pl.id}`);
+  if (!cached) return void (await loadFresh(pl));
+  setData(pl, cached.data);
+  if (Date.now() - cached.at > CH_TTL) loadFresh(pl).catch(() => {});
+}
+
+let loadingOthers = null;
+/** The rest of the playlists, behind whatever is on screen. One failing does not stop the next. */
+function loadOthers() {
+  loadingOthers ??= (async () => {
+    for (let pl; (pl = S.playlists.find((p) => !S.sets.has(p.id) && !S.trouble.has(p.id))); ) {
+      try {
+        await ensureSet(pl);
+      } catch (e) {
+        S.trouble.set(pl.id, e.message || String(e));
+      }
+      listsChanged();
+    }
+  })().finally(() => {
+    loadingOthers = null;
+  });
+  return loadingOthers;
+}
+
+/** Try a playlist that failed again. */
+async function retryPlaylist(plId) {
+  S.trouble.delete(plId);
+  listsChanged();
+  await loadOthers();
+}
+
 /**
- * Make `pl` the current playlist and start its last channel.
+ * Load `pl` first and start its last channel, then the other playlists.
  * `background`: the home screen is showing how the load goes, so nothing plays,
  * nothing navigates, and a failure is thrown to the caller.
  */
-async function usePlaylist(pl, { refresh = false, channelId = null, background = false } = {}) {
+async function usePlaylist(pl, { channelId = null, background = false } = {}) {
   S.pl = pl;
   store.prefs.write('current', pl.id);
   if (!background) stageMsg(`Loading ${esc(pl.name)}…`);
-  const cached = await store.get(`ch:${pl.id}`);
-  if (cached && !refresh) {
-    setData(cached.data);
-    if (Date.now() - cached.at > CH_TTL) loadFresh(pl).catch(() => {});
-  } else {
-    try {
-      await loadFresh(pl);
-    } catch (e) {
-      if (background) {
-        if (S.pl === pl && !S.data) S.pl = null;
-        throw e;
-      }
-      if (e.status === 401) return go(signInPath(), { replace: true });
-      stageMsg(`<strong>Could not load ${esc(pl.name)}</strong>${esc(e.message)}`);
-      return openSettings();
+  await loadMarks();
+  try {
+    await ensureSet(pl);
+    S.trouble.delete(pl.id);
+  } catch (e) {
+    if (e.status === 401) {
+      S.pl = null;
+      if (background) throw e;
+      return go(signInPath(), { replace: true });
     }
+    S.trouble.set(pl.id, e.message || String(e));
+    // Another playlist may well work: one dead provider is not a dead app.
+    const next = S.playlists.find((p) => !S.trouble.has(p.id));
+    if (next) {
+      toast(`Could not load ${pl.name}. Opening ${next.name}.`);
+      if (S.scope === pl.id) setScope(EVERY);
+      return usePlaylist(next, { channelId, background });
+    }
+    if (background) {
+      if (!S.sets.size) S.pl = null;
+      // Trying again starts with a clean slate.
+      S.trouble.clear();
+      throw e;
+    }
+    stageMsg(`<strong>Could not load ${esc(pl.name)}</strong>${esc(e.message)}`);
+    return openSettings();
   }
-  await settleLeaving();
-  S.favs = new Set(await store.get(`fav:${pl.id}`, []));
-  S.pins = await store.get(`pin:${pl.id}`, []);
-  S.recent = await store.get(`recent:${pl.id}`, []);
   await vod.loadHistory(pl.id);
   buildGroups();
+  loadOthers();
   if (background) return;
   const last = lastChannel(channelId);
   if (last) play(last);
   else stageMsg('<strong>No live channels in this playlist</strong>');
 }
 
-const lastChannel = (channelId = null) =>
-  S.byId.get(channelId) || S.byId.get(store.prefs.read(`last:${S.pl?.id}`, null)) || S.live[0] || null;
+function lastChannel(channelId = null) {
+  if (!S.pl) return null;
+  const at = (id) => id && (S.byId.get(id) || S.byId.get(keyOf(S.pl.id, id)));
+  return (
+    at(channelId) || at(store.prefs.read(`last:${S.pl.id}`, null)) || S.sets.get(S.pl.id)?.live[0] || S.live[0] || null
+  );
+}
 
-const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+/** Favorites, pins and recents of every playlist, from this device's copy. */
+async function loadMarks() {
+  const at = markEdits;
+  const all = { fav: [], pin: [], recent: [] };
+  for (const p of S.playlists)
+    for (const k of Object.keys(all))
+      all[k].push(...(await store.get(`${k}:${p.id}`, [])).map((id) => keyOf(p.id, id)));
+  // Each playlist keeps its own recents; this device remembers how they interleave.
+  const known = new Set(all.recent);
+  const order = (await store.get('recentOrder', [])).filter((k) => known.has(k));
+  if (at !== markEdits) return loadMarks(); // a star was pressed meanwhile
+  S.favs = new Set(all.fav);
+  S.pins = all.pin;
+  S.recent = [...new Set([...order, ...all.recent])];
+}
+
+let markEdits = 0; // counts them, so a slow read never undoes a newer one
+/** Write one playlist's favorites (fav), pins (pin) or recents (recent) back to the device. */
+function saveMarks(kind, plId) {
+  const from = { fav: S.favs, pin: S.pins, recent: S.recent }[kind];
+  const pre = keyOf(plId, '');
+  markEdits++;
+  return store.set(
+    `${kind}:${plId}`,
+    [...from].filter((k) => k.startsWith(pre)).map((k) => k.slice(pre.length)),
+  );
+}
+
+function setScope(id) {
+  S.scope = id;
+  store.prefs.write('scope', id);
+}
+
+/** Favorites, groups and rows follow the picker, whichever screen it is on. */
+async function pickPlaylist(id) {
+  const pl = S.playlists.find((p) => p.id === id);
+  if (S.mode === 'vod') {
+    if (!pl) return;
+    // Movies & Shows browses one catalogue at a time; "All" elsewhere stays "All".
+    if (S.scope !== EVERY) setScope(id);
+    S.pl = pl;
+    store.prefs.write('current', id);
+    buildGroups();
+    return go(`/vod/${V.kind === 'series' ? 'shows' : 'movies'}`, { replace: true });
+  }
+  setScope(pl ? id : EVERY);
+  if (pl) {
+    S.pl = pl;
+    store.prefs.write('current', id);
+  }
+  buildGroups();
+  if (S.mode === 'list') {
+    renderHead();
+    history.replaceState(history.state, '', listPath());
+  }
+  if (S.mode === 'guide') {
+    G.list = guideChannels();
+    G.row = Math.max(0, G.list.indexOf(S.playing));
+    G.top = 0;
+    syncGuideFav();
+    renderGuide();
+  }
+  if (pl && S.trouble.has(id)) retryPlaylist(id);
+}
+
+/** The picker: one button per playlist, "All" first where a list can mix them. */
+function pickerHtml() {
+  if (S.playlists.length < 2) return '';
+  const cur = S.mode === 'vod' ? S.pl?.id : S.scope;
+  const chip = (id, name, title = '') =>
+    `<button type="button" class="chip${id === cur ? ' cur' : ''}${S.trouble.has(id) ? ' bad' : ''}" data-pl="${esc(id)}" aria-pressed="${id === cur}"${title ? ` title="${esc(title)}"` : ''}>${esc(name)}${S.trouble.has(id) ? ' ⚠' : !S.sets.has(id) && id !== EVERY ? ' …' : ''}</button>`;
+  return `<div class="pl-pick" role="group" aria-label="Playlist">${S.mode === 'vod' ? '' : chip(EVERY, 'All')}${S.playlists
+    .map((p) => chip(p.id, p.name, S.trouble.get(p.id)))
+    .join('')}</div>`;
+}
+
+/** Where the picker sits on the open screen. */
+const pickSlot = () => $({ list: 'list-pick', vod: 'vod-pick', guide: 'guide-pick' }[S.mode] || '');
+const pickHeld = () => Boolean(pickSlot()?.contains(document.activeElement));
+
+/** Redraw the picker in place; the remote stays on the button it was on. */
+function paintPicker() {
+  const box = pickSlot();
+  if (!box) return;
+  const held = pickHeld();
+  box.innerHTML = pickerHtml();
+  if (held) box.querySelector('.cur')?.focus();
+}
+
+document.addEventListener('click', (e) => {
+  const b = e.target.closest?.('.pl-pick [data-pl]');
+  if (!b) return;
+  e.stopPropagation();
+  const byKey = e.detail === 0; // Enter on a remote or keyboard, not a pointer
+  pickPlaylist(b.dataset.pl);
+  if (byKey) setTimeout(() => pickSlot()?.querySelector('.cur')?.focus(), 0);
+});
+
+/** Arrow keys on the picker: along it, up to the nav, down to the filter. */
+function pickerKey(e) {
+  const btns = [...e.target.closest('.pl-pick').querySelectorAll('button')];
+  const i = btns.indexOf(e.target);
+  const k = e.key;
+  if (k === 'Enter' || k === ' ') return;
+  if (k === 'ArrowRight') btns[Math.min(btns.length - 1, i + 1)].focus();
+  else if (k === 'ArrowLeft') btns[Math.max(0, i - 1)].focus();
+  else if (k === 'ArrowUp') {
+    e.target.blur();
+    focusNav();
+  } else if (k === 'ArrowDown') ({ list: $('q'), vod: $('vq'), guide: $('gfav') })[S.mode]?.focus();
+  else if (k === 'Escape' || k === 'GoBack' || k === 'BrowserBack' || BACK_CODES.has(e.keyCode)) e.target.blur();
+  else return;
+  e.preventDefault();
+}
+
+/** Up from a filter box: the picker when there is one, else the nav. */
+function aboveFilter() {
+  const slot = pickSlot();
+  const b = slot?.querySelector('.cur') || slot?.querySelector('button');
+  if (b) b.focus();
+  else focusNav();
+}
+
+/** A playlist arrived, failed or went: redraw, with the selection and scroll where they were. */
+function listsChanged() {
+  if (!S.pl) return;
+  const box = $('channels');
+  const held = S.view[S.focus]?.id;
+  const was = S.focus;
+  buildGroups({ redraw: false });
+  if (S.mode === 'list') {
+    const i = S.view.findIndex((c) => c.id === held);
+    if (i >= 0) S.focus = i;
+    renderGroups();
+    updateCount();
+    paintPicker();
+    renderChannels();
+    if (i >= 0 && i !== was) {
+      box.scrollTop += (i - was) * rowPx();
+      renderChannels();
+    }
+  } else if (S.mode === 'guide') {
+    const row = G.list[G.row]?.id;
+    G.list = guideChannels();
+    G.row = Math.max(
+      0,
+      G.list.findIndex((c) => c.id === row),
+    );
+    syncGuideFav();
+    renderGuide();
+  } else if (S.mode === 'vod') paintPicker();
+  else if (onSettings()) openSettings({ keep: true });
+  else refreshHome();
+}
 
 /**
  * fn(), again after a pause when the server was only busy. 503/504 are nginx
@@ -214,37 +451,50 @@ async function loadFresh(pl) {
     account: data.account || null,
   };
   await store.set(`ch:${pl.id}`, { at: Date.now(), data: keep });
-  if (S.pl?.id === pl.id) {
-    setData(keep);
-    buildGroups();
-  }
+  S.trouble.delete(pl.id);
+  setData(pl, keep);
+  if (S.playlists.includes(pl)) listsChanged();
   return keep;
 }
 
-function setData(data) {
-  S.data = data;
+function setData(pl, data) {
   const live = data.channels.filter((c) => c.kind === 'live');
-  S.live = live.length ? live : data.channels;
-  S.byId = new Map(S.live.map((c) => [c.id, c]));
-  S.epg.clear();
-  S.epgAsked.clear();
-  // An M3U carries its films in the list; an Xtream line is asked (core/vod.js).
-  vod.setLocal(data.channels.some((c) => c.kind !== 'live') ? data.channels : null);
-  V.plId = null;
+  const mine = (live.length ? live : data.channels).map((c) => ({
+    ...c,
+    id: keyOf(pl.id, c.id),
+    rawId: c.id,
+    pl: pl.id,
+  }));
+  // The full list stays on disk: an M3U can carry 300,000 films.
+  const { channels, ...rest } = data;
+  S.sets.set(pl.id, { data: rest, live: mine, films: channels.some((c) => c.kind !== 'live') });
+  forgetGuide(pl.id);
+  if (V.plId === pl.id) V.plId = null;
 }
 
-function buildGroups() {
+/** Programmes are asked for again after a playlist changed. */
+function forgetGuide(plId) {
+  const pre = keyOf(plId, '');
+  for (const k of [...S.epg.keys()]) if (k.startsWith(pre)) S.epg.delete(k);
+  for (const k of [...S.epgAsked]) if (k.startsWith(pre)) S.epgAsked.delete(k);
+}
+
+function buildGroups({ redraw = true } = {}) {
+  const loaded = S.playlists.filter((p) => S.sets.has(p.id));
+  S.byId = new Map(loaded.flatMap((p) => S.sets.get(p.id).live.map((c) => [c.id, c])));
+  S.live = loaded.filter((p) => S.scope === EVERY || p.id === S.scope).flatMap((p) => S.sets.get(p.id).live);
+  if (S.playing && S.playing.kind === 'live') S.playing = S.byId.get(S.playing.id) || S.playing;
   const names = groupsOf(S.live).map((g) => ({ name: g.name, count: g.count }));
   S.groups = [
-    { name: FAV, count: S.favs.size },
-    { name: RECENT, count: S.recent.length },
+    { name: FAV, count: favCount() },
+    { name: RECENT, count: S.recent.filter(inScope).length },
     { name: ALL, count: S.live.length },
     ...names,
   ];
   if (!S.groups.some((g) => g.name === S.group)) S.group = ALL;
   setView();
   // The list may have been opened while channels were still loading.
-  if (S.mode === 'list') {
+  if (redraw && S.mode === 'list') {
     renderGroups();
     renderHead();
     renderChannels(true);
@@ -256,14 +506,18 @@ function favList() {
   const favs = S.live.filter((c) => S.favs.has(c.id));
   if (!S.pins.length) return favs;
   const top = new Set(S.pins);
-  const pinned = S.pins.map((id) => S.byId.get(id)).filter((c) => c && S.favs.has(c.id));
+  const pinned = S.pins.map((id) => S.byId.get(id)).filter((c) => c && inScope(c.id) && S.favs.has(c.id));
   return [...pinned, ...favs.filter((c) => !top.has(c.id))];
 }
 
 /** The channels of the current group, before any filter. */
 function groupList() {
   if (S.group === FAV) return favList();
-  if (S.group === RECENT) return S.recent.map((id) => S.byId.get(id)).filter(Boolean);
+  if (S.group === RECENT)
+    return S.recent
+      .filter(inScope)
+      .map((id) => S.byId.get(id))
+      .filter(Boolean);
   if (S.group === ALL) return S.live;
   return S.live.filter((c) => c.group === S.group);
 }
@@ -286,7 +540,7 @@ function setView() {
 
 async function play(ch, { viaProxy = false, url = null, programme = null } = {}) {
   if (!ch) return;
-  if (ch.kind && ch.kind !== 'live') return playVod(ch);
+  if (ch.kind && ch.kind !== 'live') return playVod({ ...ch, id: ch.rawId ?? ch.id });
   fsDeclined = false;
   autoFullscreen();
   if (S.vod) {
@@ -297,10 +551,12 @@ async function play(ch, { viaProxy = false, url = null, programme = null } = {})
   if (S.playing && S.playing.id !== ch.id && S.playing.kind !== 'vod') S.previous = S.playing;
   S.playing = ch;
   S.catchup = programme ? { programme } : null;
-  store.prefs.write(`last:${S.pl.id}`, ch.id);
+  store.prefs.write(`last:${ch.pl}`, ch.rawId);
+  store.prefs.write('current', ch.pl);
   if (S.mode === 'tv' && /^\/(watch\/|$)/.test(location.pathname)) history.replaceState(history.state, '', watchPath());
-  S.recent = [ch.id, ...S.recent.filter((id) => id !== ch.id)].slice(0, 40);
-  store.set(`recent:${S.pl.id}`, S.recent);
+  S.recent = [ch.id, ...S.recent.filter((id) => id !== ch.id)].slice(0, 40 * Math.max(1, S.playlists.length));
+  store.set('recentOrder', S.recent);
+  saveMarks('recent', ch.pl);
   account.changed();
   showBanner();
   stageMsg('');
@@ -308,7 +564,7 @@ async function play(ch, { viaProxy = false, url = null, programme = null } = {})
   S.attached = null;
   const video = $('video');
   video.removeAttribute('src');
-  const target = api.playable(iosUrl(url || ch.url), { viaProxy });
+  const target = api.playable(iosUrl(url || ch.url, ch), { viaProxy });
   const mine = {};
   S.current = mine;
   let failed = false;
@@ -375,6 +631,7 @@ async function playVod(item, { start = null, remuxed = false, show = undefined }
   if (S.vod?.item.id !== item.id) fsDeclined = false;
   autoFullscreen();
   if (S.playing && S.playing.kind === 'live') S.previous = S.playing;
+  const plId = S.vod?.item.id === item.id ? S.vod.plId : S.pl?.id;
   show = show === undefined ? (S.vod?.item.id === item.id ? S.vod.show : vodShowFor(item)) : show;
   S.playing = item;
   S.catchup = null;
@@ -401,7 +658,14 @@ async function playVod(item, { start = null, remuxed = false, show = undefined }
         remux = true;
     }
   }
-  S.vod = { item, show, offset: remux ? at : 0, remux, duration: info?.duration || item.duration || item.dur || null };
+  S.vod = {
+    item,
+    show,
+    plId,
+    offset: remux ? at : 0,
+    remux,
+    duration: info?.duration || item.duration || item.dur || null,
+  };
   showBanner();
   stageMsg(`Opening ${esc(item.name)}…`);
   if (remux && !S.vod.duration) {
@@ -497,11 +761,11 @@ function vodDuration() {
 
 let lastSaved = 0;
 function saveVodPos() {
-  if (!S.vod || !S.pl) return;
+  if (!S.vod?.plId) return;
   const t = vodTime();
   if (!t) return;
   lastSaved = Date.now();
-  vod.remember(S.pl.id, S.vod.item, t, vodDuration(), S.vod.show);
+  vod.remember(S.vod.plId, S.vod.item, t, vodDuration(), S.vod.show);
 }
 
 /** Jump to `t` seconds. Inside what ffmpeg has made: a seek; past it: a new start. */
@@ -529,7 +793,7 @@ $('video').addEventListener('ended', () => {
   if (!S.vod) return;
   const dur = vodDuration();
   if (dur && vodTime() < dur - 30) return; // an ffmpeg session ending early is not the end
-  vod.remember(S.pl.id, S.vod.item, dur || vodTime(), dur, S.vod.show);
+  vod.remember(S.vod.plId, S.vod.item, dur || vodTime(), dur, S.vod.show);
   const next = vod.nextEpisode(S.vod.show, S.vod.item);
   if (next) {
     toast(`Next: ${vod.epLabel(next)} ${next.name}`);
@@ -541,8 +805,8 @@ $('video').addEventListener('ended', () => {
  * An Xtream line that also serves HLS gives Safari on iPhone the .m3u8 of the
  * same channel, so nothing has to be converted on the server.
  */
-function iosUrl(url) {
-  const formats = S.data?.account?.formats || [];
+function iosUrl(url, ch) {
+  const formats = dataOf(ch)?.account?.formats || [];
   if (api.canMse() || !formats.includes('m3u8')) return url;
   return url.replace(/(\/live\/[^/]+\/[^/]+\/\d+)\.ts(\?|$)/, '$1.m3u8$2');
 }
@@ -550,8 +814,8 @@ function iosUrl(url) {
 function zap(step) {
   const list = S.view.length && S.view.includes(S.playing) ? S.view : S.live;
   const i = list.indexOf(S.playing);
-  const next = list[(i + step + list.length) % list.length];
-  play(next);
+  // Playing something the picker has filtered out: start at the near end.
+  play(i < 0 ? list[step > 0 ? 0 : list.length - 1] : list[(i + step + list.length) % list.length]);
 }
 
 function stageMsg(html) {
@@ -569,20 +833,32 @@ const GUIDE_BACK = 6 * 3600_000;
 const GUIDE_AHEAD = 18 * 3600_000;
 
 async function ensureEpg(channels) {
-  if (!S.data?.epgUrl) return;
-  const want = channels.filter((c) => !S.epgAsked.has(c.id)).slice(0, 400);
+  const want = channels.filter((c) => dataOf(c)?.epgUrl && !S.epgAsked.has(c.id)).slice(0, 400);
   if (!want.length) return;
-  for (const c of want) S.epgAsked.add(c.id);
-  try {
-    const now = Date.now();
-    const got = await api.guide(S.data.epgUrl, want, now - GUIDE_BACK, now + GUIDE_AHEAD);
-    for (const [id, list] of Object.entries(got)) S.epg.set(id, list);
-    if (S.mode === 'list') renderChannels();
-    if (S.mode === 'guide') renderGuide();
-    if (!$('banner').hidden) showBanner(false);
-  } catch {
-    for (const c of want) S.epgAsked.delete(c.id);
-  }
+  // Each playlist has its own guide, and one that is down leaves the others be.
+  const byPl = groupByPl(want);
+  await Promise.all(
+    [...byPl].map(async ([plId, list]) => {
+      for (const c of list) S.epgAsked.add(c.id);
+      try {
+        const now = Date.now();
+        const ask = list.map((c) => ({ ...c, id: c.rawId }));
+        const got = await api.guide(dataOf(list[0]).epgUrl, ask, now - GUIDE_BACK, now + GUIDE_AHEAD);
+        for (const [id, progs] of Object.entries(got)) S.epg.set(keyOf(plId, id), progs);
+        if (S.mode === 'list') renderChannels();
+        if (S.mode === 'guide') renderGuide();
+        if (!$('banner').hidden) showBanner(false);
+      } catch {
+        for (const c of list) S.epgAsked.delete(c.id);
+      }
+    }),
+  );
+}
+
+function groupByPl(list) {
+  const m = new Map();
+  for (const c of list) m.set(c.pl, [...(m.get(c.pl) || []), c]);
+  return m;
 }
 
 // Programmes roll over; ask again every half hour.
@@ -604,8 +880,8 @@ function showBanner(autohide = true) {
   $('banner-info').innerHTML = `
     ${logo(ch, 'logo')}
     <div>
-      <div><span class="no">${ch.chno ?? ''}</span> <span class="name">${esc(ch.name)}</span></div>
-      ${now ? `<div class="now">${esc(now.title)} <span class="times">${hhmm(now.start)} – ${hhmm(now.stop)}</span></div>` : `<div class="now times">${S.data?.epgUrl ? 'No programme information' : esc(ch.group)}</div>`}
+      <div><span class="no">${ch.chno ?? ''}</span> <span class="name">${esc(ch.name)}</span> ${provTag(ch.pl)}</div>
+      ${now ? `<div class="now">${esc(now.title)} <span class="times">${hhmm(now.start)} – ${hhmm(now.stop)}</span></div>` : `<div class="now times">${dataOf(ch)?.epgUrl ? 'No programme information' : esc(ch.group)}</div>`}
       ${now && !S.catchup ? `<div class="bar"><i style="width:${(progress(now) * 100).toFixed(1)}%"></i></div>` : ''}
       ${next ? `<div class="next">Next: ${hhmm(next.start)} ${esc(next.title)}</div>` : ''}
     </div>
@@ -628,7 +904,7 @@ function showVodBanner(autohide) {
     ${logo({ name: title, logo: item.logo || show?.logo }, 'logo poster')}
     <div>
       <div><span class="name">${esc(title)}</span></div>
-      <div class="now">${esc(sub)}</div>
+      <div class="now">${esc(sub)} ${provTag(S.vod.plId)}</div>
       ${next ? `<div class="next">Next: ${vod.epLabel(next)} ${esc(next.name)}</div>` : ''}
     </div>
     <div class="tags"><span class="tag">${ep ? 'EPISODE' : 'MOVIE'}</span>${next ? '<button type="button" class="fav-btn banner-fav vod-next">Next episode ▸</button>' : ''}</div>`;
@@ -890,11 +1166,13 @@ function pickGroup(i) {
 
 function renderHead(focusFilter = false) {
   const h = $('list-head');
-  h.innerHTML = `<button type="button" class="close-btn" id="list-close" aria-label="Close, back to the picture">✕</button><h2>${esc(S.group)}</h2>
+  const held = pickHeld();
+  h.innerHTML = `<div id="list-pick" class="pick-slot">${pickerHtml()}</div><button type="button" class="close-btn" id="list-close" aria-label="Close, back to the picture">✕</button><h2>${esc(S.group)}</h2>
     <input id="q" class="filter" type="search" placeholder="Filter by name or number" value="${esc(S.query)}" autocomplete="off" spellcheck="false" aria-label="Filter channels">
     <span class="hint" id="list-count"></span>`;
   updateCount();
   $('list-close').onclick = () => closeToPicture();
+  if (held) pickSlot().querySelector('.cur')?.focus();
   const q = $('q');
   q.oninput = () => {
     S.query = q.value.trim();
@@ -916,10 +1194,29 @@ function updateCount() {
         : `${S.view.length} · ☆ or F favorites · ◀ groups`;
 }
 
+/** Why a picked playlist has nothing to show: still loading, or it did not load. */
+function waitingMsg() {
+  const picked = S.scope === EVERY ? null : S.scope;
+  if (picked && S.trouble.has(picked))
+    return `<strong>${esc(plName(picked))} did not load.</strong> ${esc(S.trouble.get(picked))} <button type="button" class="btn" data-retry="${esc(picked)}">Try again</button>`;
+  const wait = S.playlists.filter((p) => (!picked || p.id === picked) && !S.sets.has(p.id) && !S.trouble.has(p.id));
+  if (!wait.length || S.query || G.q) return '';
+  return `<span class="spin" aria-hidden="true"></span>Loading ${esc(wait.map((p) => p.name).join(', '))}…`;
+}
+document.addEventListener('click', (e) => {
+  const b = e.target.closest?.('[data-retry]');
+  if (b) retryPlaylist(b.dataset.retry);
+});
+
 function renderChannels(scrollToFocus = false) {
   const box = $('channels');
   const rp = rowPx();
   if (!S.view.length) {
+    const wait = waitingMsg();
+    if (wait) {
+      box.innerHTML = `<div class="empty">${wait}</div>`;
+      return;
+    }
     box.innerHTML = `<div class="empty">${S.group === FAV && !S.query ? 'No favorites yet. Tap ☆ on any channel, or press F while it is selected or playing.' : S.query ? `No channel here matches "${esc(S.query)}".` : 'Nothing here.'}</div>`;
     return;
   }
@@ -952,7 +1249,7 @@ function renderChannels(scrollToFocus = false) {
     rows.push(`<div class="${cls}" data-i="${i}" style="top:${i * rp + 4}px${fade}" role="option">
       <span class="no">${c.chno ?? i + 1}</span>${logo(c, 'logo')}
       <span class="meta"><div class="nm">${esc(c.name)}</div>
-      <div class="pg">${now ? `${esc(now.title)}` : S.data?.epgUrl ? '&nbsp;' : esc(c.group)}</div>
+      <div class="pg">${provTag(c.pl)}${now ? `${esc(now.title)}` : dataOf(c)?.epgUrl ? '&nbsp;' : esc(c.group)}</div>
       ${now ? `<div class="bar"><i style="width:${(progress(now) * 100).toFixed(1)}%"></i></div>` : ''}</span>
       <span class="acts">${
         S.group === FAV && !out
@@ -1021,7 +1318,7 @@ const LEAVE_MS = 10000;
 const PIN_ICON =
   '<svg viewBox="0 0 24 24" width="1em" height="1em" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 4h14M12 20V9M6 14l6-6 6 6"/></svg>';
 /**
- * Favorites on their way out: id -> { ch, plId, at, timer }. Where a list shows
+ * Favorites on their way out: id -> { ch, at, timer }. Where a list shows
  * favorites only, un-starring one would make its row vanish under the finger,
  * so it fades for ten seconds first and the same star (or F) keeps it. It is
  * still a favorite, here and in the synced library, until the timer fires.
@@ -1032,7 +1329,7 @@ const leaving = new Map();
 const favsOnly = () => (S.mode === 'list' && S.group === FAV) || (S.mode === 'guide' && G.favs);
 
 async function toggleFav(ch) {
-  if (!ch) return;
+  if (!ch?.pl) return; // a film is not a channel
   const out = leaving.get(ch.id);
   if (out) {
     clearTimeout(out.timer);
@@ -1042,44 +1339,31 @@ async function toggleFav(ch) {
   }
   if (S.favs.has(ch.id) && favsOnly()) {
     const id = ch.id;
-    leaving.set(id, { ch, plId: S.pl.id, at: Date.now(), timer: setTimeout(() => dropFav(id), LEAVE_MS) });
+    leaving.set(id, { ch, at: Date.now(), timer: setTimeout(() => dropFav(id), LEAVE_MS) });
     toast(`${ch.name} leaves favorites in 10 seconds. ☆ or F again keeps it.`);
     return paintFavs();
   }
   await setFav(ch, !S.favs.has(ch.id));
 }
 
-/** The ten seconds are up (or the playlist is changing): it goes for real. */
+/** The ten seconds are up: it goes for real. */
 async function dropFav(id) {
   const out = leaving.get(id);
   if (!out) return;
   clearTimeout(out.timer);
   leaving.delete(id);
-  if (S.pl?.id === out.plId) return setFav(out.ch, false, true);
-  for (const k of ['fav', 'pin']) {
-    const list = await store.get(`${k}:${out.plId}`, []);
-    await store.set(
-      `${k}:${out.plId}`,
-      list.filter((x) => x !== id),
-    );
-  }
-  account.changed();
-}
-
-/** Nothing is left fading across a playlist change. */
-async function settleLeaving() {
-  for (const id of [...leaving.keys()]) await dropFav(id);
+  if (S.playlists.some((p) => p.id === out.ch.pl)) await setFav(out.ch, false, true);
 }
 
 async function setFav(ch, on, quiet = false) {
   on ? S.favs.add(ch.id) : S.favs.delete(ch.id);
-  await store.set(`fav:${S.pl.id}`, [...S.favs]);
+  await saveMarks('fav', ch.pl);
   if (!on && S.pins.includes(ch.id)) {
     S.pins = S.pins.filter((id) => id !== ch.id);
-    await store.set(`pin:${S.pl.id}`, S.pins);
+    await saveMarks('pin', ch.pl);
   }
   account.changed();
-  if (S.groups[0]) S.groups[0].count = S.favs.size;
+  if (S.groups[0]) S.groups[0].count = favCount();
   if (S.mode === 'guide' && !quiet) toast(on ? `★ ${ch.name} added to favorites` : `${ch.name} removed from favorites`);
   paintFavs();
 }
@@ -1117,7 +1401,7 @@ async function togglePin(ch) {
   const was = S.pins.includes(ch.id);
   S.pins = S.pins.filter((id) => id !== ch.id);
   if (!was) S.pins.unshift(ch.id);
-  await store.set(`pin:${S.pl.id}`, S.pins);
+  await saveMarks('pin', ch.pl);
   account.changed();
   toast(was ? `${ch.name} is back in its usual place` : `${ch.name} moved to the top of favorites`);
   if (S.mode === 'list' && S.group === FAV) {
@@ -1151,7 +1435,26 @@ async function openVod({ seg, arg, q = '' } = {}) {
   $('vod').hidden = false;
   const seq = ++V.seq;
   if (V.plId !== S.pl.id) {
-    Object.assign(V, { plId: S.pl.id, catsKind: null, cats: [], items: [], show: null, cat: null, itemsKey: '' });
+    const pl = S.pl;
+    Object.assign(V, { plId: pl.id, catsKind: null, cats: [], items: [], show: null, cat: null, itemsKey: '' });
+    V.loading = `Loading ${pl.name}…`;
+    renderVod();
+    await vod.loadHistory(pl.id);
+    let films = null;
+    try {
+      await ensureSet(pl);
+      // An M3U carries its films in the list; an Xtream line is asked (core/vod.js).
+      if (S.sets.get(pl.id)?.films) films = (await store.get(`ch:${pl.id}`))?.data.channels || null;
+    } catch (e) {
+      S.trouble.set(pl.id, e.message || String(e));
+    }
+    if (seq !== V.seq || S.mode !== 'vod') {
+      if (V.plId === pl.id) V.plId = null;
+      return;
+    }
+    vod.setLocal(films);
+    V.plId = pl.id;
+    V.loading = '';
   }
   const seriesId = seg === 'show' ? Number(arg) : null;
   V.kind = seriesId || seg === 'shows' ? 'series' : 'movie';
@@ -1254,9 +1557,10 @@ function vodTitle() {
 
 function renderVodHead() {
   const h = $('vod-head');
+  const held = pickHeld();
   const searching = V.cat === vod.SEARCH && !V.show;
   const seasons = V.show ? vod.seasonsOf(V.show) : [];
-  h.innerHTML = `<button type="button" class="close-btn" id="vod-close" aria-label="Close, back to the picture">✕</button>
+  h.innerHTML = `<div id="vod-pick" class="pick-slot">${V.show ? '' : pickerHtml()}</div><button type="button" class="close-btn" id="vod-close" aria-label="Close, back to the picture">✕</button>
     ${V.show ? '<button type="button" class="close-btn" id="vod-back" aria-label="Back to the shows">‹</button>' : '<button type="button" class="close-btn vod-cats" id="vod-cats" aria-label="Categories">☰</button>'}
     <h2>${esc(vodTitle())}</h2>
     <input id="vq" class="filter" type="search" placeholder="${searching ? `Search all ${vod.kindName(V.kind).toLowerCase()}…` : 'Filter…'}" value="${esc(V.q)}" autocomplete="off" spellcheck="false" aria-label="${searching ? 'Search' : 'Filter'}">
@@ -1265,6 +1569,7 @@ function renderVodHead() {
     <span class="hint" id="vod-count"></span>`;
   updateVodCount();
   $('vod-close').onclick = () => closeToPicture();
+  if (held) pickSlot().querySelector('.cur')?.focus();
   if ($('vod-back')) $('vod-back').onclick = () => goBack();
   if ($('vod-cats'))
     $('vod-cats').onclick = () => {
@@ -1349,7 +1654,7 @@ function vodRowHtml(x, i) {
       );
   return `<div class="${cls}" data-i="${i}" role="option">
     ${logo({ name, logo: x.logo || x.show?.logo }, 'logo poster')}
-    <span class="meta"><div class="nm">${esc(name)}</div><div class="pg">${esc(bits.join(' · ')) || '&nbsp;'}</div>${bar}</span>
+    <span class="meta"><div class="nm">${esc(name)}</div><div class="pg">${provTag(V.plId)}${esc(bits.join(' · ')) || '&nbsp;'}</div>${bar}</span>
     <span class="go">${x.kind === 'series' ? '›' : '▶'}</span></div>`;
 }
 
@@ -1453,10 +1758,11 @@ function guidePath() {
 }
 
 function syncGuideFav() {
+  paintPicker();
   const b = $('gfav');
   b.classList.toggle('on', G.favs);
   b.setAttribute('aria-pressed', String(G.favs));
-  b.textContent = G.favs ? `★ Favorites (${S.favs.size})` : '☆ Favorites only';
+  b.textContent = G.favs ? `★ Favorites (${favCount()})` : '☆ Favorites only';
 }
 
 function setGuideFavs(on) {
@@ -1534,13 +1840,13 @@ function renderGuide() {
       cells += `<div class="g-p${p.stop <= Date.now() ? ' past' : ''}${on ? ' on' : ''}${focus ? ' focus' : ''}" data-r="${r}" data-t="${p.start}" style="left:${chW + (x0 - G.start) * pxPerMs + 2}px;width:${Math.max(4, (x1 - x0) * pxPerMs - 4)}px">${esc(p.title)}</div>`;
     }
     if (!inWin.length) {
-      cells = `<div class="g-p nodata${r === G.row ? ' focus' : ''}" data-r="${r}" style="left:${chW + 2}px;width:${span * pxPerMs - 4}px">${S.data?.epgUrl ? (S.epgAsked.has(c.id) ? 'No information' : 'Loading…') : esc(c.name)}</div>`;
+      cells = `<div class="g-p nodata${r === G.row ? ' focus' : ''}" data-r="${r}" style="left:${chW + 2}px;width:${span * pxPerMs - 4}px">${dataOf(c)?.epgUrl ? (S.epgAsked.has(c.id) ? 'No information' : 'Loading…') : esc(c.name)}</div>`;
     }
     const out = leaving.get(c.id);
-    rows += `<div class="g-row${out ? ' leaving' : ''}" style="top:${k * rowH}px${out ? `;animation-delay:-${Date.now() - out.at}ms` : ''}"><div class="g-ch" data-r="${r}"><span class="no">${c.chno ?? r + 1}</span>${logo(c, 'logo')}<span class="nm">${esc(c.name)}</span></div>${cells}</div>`;
+    rows += `<div class="g-row${out ? ' leaving' : ''}" style="top:${k * rowH}px${out ? `;animation-delay:-${Date.now() - out.at}ms` : ''}"><div class="g-ch" data-r="${r}"><span class="no">${c.chno ?? r + 1}</span>${logo(c, 'logo')}<span class="nm">${esc(c.name)}${provTag(c.pl)}</span></div>${cells}</div>`;
   });
   if (!G.list.length) {
-    grid.innerHTML = `<div class="empty">${G.favs && !S.favs.size ? 'No favorites yet. Press F on a channel (or tap ☆) to add one, or switch Favorites off.' : `No channel here matches "${esc(G.q)}".`}</div>`;
+    grid.innerHTML = `<div class="empty">${waitingMsg() || (G.favs && !favCount() ? 'No favorites yet. Press F on a channel (or tap ☆) to add one, or switch Favorites off.' : `No channel here matches "${esc(G.q)}".`)}</div>`;
     return renderGuideInfo();
   }
   grid.innerHTML = `<div class="g-times">${times}</div>${nowX > chW ? `<div class="g-now" style="left:${nowX}px"></div>` : ''}<div class="g-rows">${rows}</div>`;
@@ -1563,7 +1869,7 @@ function renderGuideInfo() {
   }
   if (!ch) return (text.innerHTML = '');
   const can = p && p.stop <= Date.now() && ch.catchup;
-  text.innerHTML = `<div class="times">${esc(ch.name)}${ch.catchup ? ' · catch-up' : ''}</div>
+  text.innerHTML = `<div class="times">${esc(ch.name)} ${provTag(ch.pl)}${ch.catchup ? ' · catch-up' : ''}</div>
     <h2>${esc(p?.title || ch.name)}</h2>
     ${p ? `<div class="times">${new Date(p.start).toLocaleDateString([], { weekday: 'short', day: 'numeric', month: 'short' })} · ${hhmm(p.start)} – ${hhmm(p.stop)}${p.category ? ` · ${esc(p.category)}` : ''}${can ? ' · OK to watch from the start' : ''}</div>` : ''}
     ${p?.desc ? `<p>${esc(p.desc)}</p>` : ''}`;
@@ -1602,7 +1908,7 @@ function guideOk({ close = false } = {}) {
   const { ch, p } = focusedProgramme();
   if (!ch) return;
   if (p && p.stop <= Date.now() && ch.catchup) {
-    const url = catchupUrl(ch, S.data.source, p.start, p.stop, S.data.account?.timeZone);
+    const url = catchupUrl(ch, dataOf(ch).source, p.start, p.stop, dataOf(ch).account?.timeZone);
     if (url) {
       play(ch, { url, programme: p });
       return close && closeToPicture();
@@ -1643,92 +1949,161 @@ $('guide-grid').addEventListener(
 const ringDock = document.querySelector('.ring-dock');
 const dockFooter = () => ringDock && $('sheet').append(ringDock);
 
-function openSetup(first = true) {
+/** Add a playlist, or (`edit`) change the name, address, login or guide of one. */
+function openSetup(first = true, edit = null) {
   closeAll();
   S.mode = 'sheet';
   $('sheet').dataset.screen = 'settings';
+  $('sheet').dataset.view = 'form';
   delete $('sheet').dataset.ad;
   syncNav();
   const sheet = $('sheet');
   sheet.hidden = false;
+  const src = edit?.source || {};
+  let tab = { xtream: 'xtream', text: 'file' }[src.type] || 'm3u';
+  const verb = edit ? 'Save' : 'Add playlist';
+  const tabs = { m3u: 'M3U playlist', xtream: 'Xtream Codes', file: 'File' };
+  const where = !api.serverInfo.public
+    ? 'Running locally: nothing leaves this machine.'
+    : account.current()
+      ? 'Your playlists are stored encrypted in your account and are there wherever you sign in. A file is kept on this device only.'
+      : 'Your playlist and login are kept in this browser only.';
   sheet.innerHTML = `<div class="card">
-    <h1><img src="/icon.svg" alt="">hdtilt</h1>
-    <p class="sub">${first ? 'Add your playlist to start watching. hdtilt is a player: it comes with no channels.' : 'Add a playlist'}</p>
-    <p class="sub">No playlist yet? <a href="https://ch4nnels.com" target="_blank" rel="noopener">Compare IPTV services on ch4nnels.com</a></p>
-    <div class="tabs" role="tablist"><button class="on" data-tab="m3u">M3U playlist</button><button data-tab="xtream">Xtream Codes</button><button data-tab="file">File</button></div>
+    <h1><img src="/icon.svg" alt="">${edit ? 'Edit playlist' : 'hdtilt'}</h1>
+    ${
+      edit
+        ? ''
+        : `<p class="sub">${first ? 'Add your playlist to start watching. hdtilt is a player: it comes with no channels.' : 'Add a playlist'}</p>
+    <p class="sub">No playlist yet? <a href="https://ch4nnels.com" target="_blank" rel="noopener">Compare IPTV services on ch4nnels.com</a></p>`
+    }
+    <div class="tabs" role="tablist">${Object.entries(tabs)
+      .map(([k, t]) => `<button type="button" class="${k === tab ? 'on' : ''}" data-tab="${k}">${t}</button>`)
+      .join('')}</div>
     <form id="addf">
-      <label for="f-name">Name</label><input class="field" id="f-name" placeholder="My TV" value="${S.playlists.length ? '' : 'My TV'}">
-      <div data-pane="m3u"><label for="f-url">Playlist URL</label><input class="field" id="f-url" inputmode="url" placeholder="https://provider.example/playlist.m3u"></div>
-      <div data-pane="xtream" hidden>
-        <label for="f-server">Server</label><input class="field" id="f-server" inputmode="url" placeholder="http://provider.example:8080">
-        <label for="f-user">Username</label><input class="field" id="f-user" autocomplete="username">
-        <label for="f-pass">Password</label><input class="field" id="f-pass" type="password" autocomplete="current-password">
+      <label for="f-name">Name</label><input class="field" id="f-name" placeholder="My TV" value="${esc(edit ? edit.name : S.playlists.length ? '' : 'My TV')}">
+      <div data-pane="m3u"><label for="f-url">Playlist URL</label><input class="field" id="f-url" inputmode="url" placeholder="https://provider.example/playlist.m3u" value="${esc(src.url)}"></div>
+      <div data-pane="xtream">
+        <label for="f-server">Server</label><input class="field" id="f-server" inputmode="url" placeholder="http://provider.example:8080" value="${esc(src.server)}">
+        <label for="f-user">Username</label><input class="field" id="f-user" autocomplete="off" value="${esc(src.username)}">
+        <label for="f-pass">Password</label><input class="field" id="f-pass" type="password" autocomplete="off" value="${esc(src.password)}">
       </div>
-      <div data-pane="file" hidden><label for="f-file">M3U file</label><input class="field" id="f-file" type="file" accept=".m3u,.m3u8,audio/x-mpegurl,application/vnd.apple.mpegurl,text/plain"></div>
-      <label for="f-epg">TV guide URL (XMLTV, optional)</label><input class="field" id="f-epg" inputmode="url" placeholder="Read from the playlist when it names one">
-      <div class="err" id="f-err"></div>
-      <div class="actions"><button class="btn primary" type="submit">Add playlist</button>${first ? '' : '<button class="btn" type="button" id="f-cancel">Cancel</button>'}</div>
+      <div data-pane="file"><label for="f-file">M3U file${src.type === 'text' ? ' (leave empty to keep the one you have)' : ''}</label><input class="field" id="f-file" type="file" accept=".m3u,.m3u8,audio/x-mpegurl,application/vnd.apple.mpegurl,text/plain"></div>
+      <label for="f-epg">TV guide URL (XMLTV, optional)</label><input class="field" id="f-epg" inputmode="url" placeholder="Read from the playlist when it names one" value="${esc(src.epg)}">
+      <div class="err" id="f-err" role="alert"></div>
+      <div class="actions"><button class="btn primary" type="submit">${verb}</button><button class="btn" type="button" id="f-anyway" hidden>Save it anyway</button>${first ? '' : '<button class="btn" type="button" id="f-cancel">Cancel</button>'}</div>
     </form>
-    <p class="note">${api.serverInfo.public ? 'Your playlist and login are kept in this browser only. Streams this page cannot reach directly pass through hdtilt.com. Prefer nothing in between? Get the <a href="https://github.com/profullstack/hdtilt.com#install" target="_blank" rel="noopener">desktop app or CLI</a>.' : 'Running locally: nothing leaves this machine.'} Open source: <a href="https://github.com/profullstack/hdtilt.com" target="_blank" rel="noopener">github.com/profullstack/hdtilt.com</a></p>
+    <p class="note">${where} ${api.serverInfo.public ? 'Streams this page cannot reach directly pass through hdtilt.com. Prefer nothing in between? Get the <a href="https://github.com/profullstack/hdtilt.com#install" target="_blank" rel="noopener">desktop app or CLI</a>.' : ''} Open source: <a href="https://github.com/profullstack/hdtilt.com" target="_blank" rel="noopener">github.com/profullstack/hdtilt.com</a></p>
   </div>`;
   dockFooter();
-  let tab = 'm3u';
+  const showTab = () => {
+    for (const x of sheet.querySelectorAll('[data-tab]')) x.classList.toggle('on', x.dataset.tab === tab);
+    for (const p of sheet.querySelectorAll('[data-pane]')) p.hidden = p.dataset.pane !== tab;
+  };
+  showTab();
   sheet.querySelectorAll('[data-tab]').forEach((b) => {
     b.onclick = () => {
       tab = b.dataset.tab;
-      for (const x of sheet.querySelectorAll('[data-tab]')) x.classList.toggle('on', x === b);
-      for (const p of sheet.querySelectorAll('[data-pane]')) p.hidden = p.dataset.pane !== tab;
+      showTab();
     };
   });
   $('f-cancel')?.addEventListener('click', () => back());
-  $('addf').onsubmit = async (e) => {
-    e.preventDefault();
-    const err = $('f-err');
-    err.textContent = '';
-    const name = $('f-name').value.trim() || 'My TV';
+
+  /** The source as typed, or throws what is missing. */
+  const typed = async () => {
     const epg = $('f-epg').value.trim();
     let source;
-    if (tab === 'm3u') source = { type: 'm3u', url: $('f-url').value.trim() };
-    else if (tab === 'xtream')
+    if (tab === 'm3u') {
+      source = { type: 'm3u', url: $('f-url').value.trim() };
+      if (!/^https?:\/\//i.test(source.url)) throw new Error('Paste the full playlist URL, starting with http');
+    } else if (tab === 'xtream') {
       source = {
         type: 'xtream',
         server: $('f-server').value.trim(),
         username: $('f-user').value.trim(),
         password: $('f-pass').value,
       };
-    else {
+      if (!(source.server && source.username && source.password))
+        throw new Error('Server, username and password are all needed');
+    } else {
       const file = $('f-file').files[0];
-      if (!file) return (err.textContent = 'Choose a file');
-      source = { type: 'text', text: await file.text() };
+      if (!file && src.type !== 'text') throw new Error('Choose a file');
+      source = { type: 'text', text: file ? await file.text() : src.text };
     }
-    if (source.type === 'm3u' && !/^https?:\/\//i.test(source.url))
-      return (err.textContent = 'Paste the full playlist URL, starting with http');
-    if (source.type === 'xtream' && !(source.server && source.username && source.password))
-      return (err.textContent = 'Server, username and password are all needed');
     if (epg) source.epg = epg;
-    const btn = e.submitter || sheet.querySelector('.primary');
-    btn.disabled = true;
-    btn.textContent = 'Loading channels…';
+    return source;
+  };
+
+  const submit = async ({ anyway = false } = {}) => {
+    const err = $('f-err');
+    const btn = sheet.querySelector('.primary');
+    err.textContent = '';
+    $('f-anyway').hidden = true;
+    let loading = false;
     try {
-      const pl = { id: `p${Date.now().toString(36)}`, name, source };
-      if (source.type === 'text') await loadLocalFile(pl);
-      else await loadFresh(pl);
-      S.playlists.push(pl);
-      account.changed();
-      await store.set(
-        'playlists',
-        S.playlists.filter((p) => p.source.type !== 'saved'),
-      );
-      await usePlaylist(pl);
-      go(watchPath(), { replace: true });
+      const source = await typed();
+      const name = $('f-name').value.trim() || edit?.name || 'My TV';
+      const text = JSON.stringify(source);
+      const twin = S.playlists.find((p) => p.id !== edit?.id && JSON.stringify(p.source) === text);
+      if (twin) throw new Error(`You already have this playlist: ${twin.name}`);
+      const pl = { id: edit?.id || `p${Date.now().toString(36)}`, name, source };
+      const moved = !edit || JSON.stringify(edit.source) !== text;
+      if (moved && !anyway) {
+        btn.disabled = true;
+        btn.textContent = 'Loading channels…';
+        loading = true;
+        if (source.type === 'text') await loadLocalFile(pl);
+        else await loadFresh(pl);
+        loading = false;
+      } else if (moved) {
+        // Kept although it did not load: nothing of the old address stays.
+        await store.del(`ch:${pl.id}`);
+        S.sets.delete(pl.id);
+        S.trouble.set(pl.id, 'It did not load when it was saved.');
+      }
+      await keepPlaylist(pl, Boolean(edit));
     } catch (ex) {
       err.textContent = ex.message;
+      $('f-anyway').hidden = !loading || tab === 'file';
       btn.disabled = false;
-      btn.textContent = 'Add playlist';
+      btn.textContent = verb;
     }
   };
-  setTimeout(() => $('f-url')?.focus(), 50);
+  $('addf').onsubmit = (e) => {
+    e.preventDefault();
+    submit();
+  };
+  $('f-anyway').onclick = () => submit({ anyway: true });
+  setTimeout(() => (edit ? $('f-name') : $('f-url'))?.focus(), 50);
 }
+
+/** Store a new or changed playlist, here and in the account, and go where it can be seen. */
+async function keepPlaylist(pl, existing) {
+  if (existing) S.playlists = S.playlists.map((p) => (p.id === pl.id ? pl : p));
+  else S.playlists = [...S.playlists, pl];
+  if (S.pl?.id === pl.id) S.pl = pl;
+  await savePlaylists();
+  const saved = await account.saveLibrary().then(
+    () => true,
+    () => false,
+  );
+  if (!saved) toast(`${pl.name} is kept on this device; it goes to your account as soon as we reach it.`);
+  if (existing || S.trouble.has(pl.id)) {
+    if (saved) toast(`${pl.name} saved`);
+    if (S.pl) buildGroups();
+    return go('/settings', { replace: true });
+  }
+  // The new one plays, and the lists show it: next to the others, or picked.
+  if (S.scope !== EVERY) setScope(pl.id);
+  await usePlaylist(pl);
+  go(watchPath(), { replace: true });
+}
+
+const MARKS = ['ch', 'fav', 'pin', 'recent'];
+const savePlaylists = () =>
+  store.set(
+    'playlists',
+    S.playlists.filter((p) => p.source.type !== 'saved'),
+  );
 
 /** A file is parsed in the browser; it never needs the server. */
 async function loadLocalFile(pl) {
@@ -1737,76 +2112,179 @@ async function loadLocalFile(pl) {
   if (!channels.length) throw new Error('no channels found in that file');
   const data = { channels, epgUrl: pl.source.epg || epgUrl, source: pl.source, account: null };
   await store.set(`ch:${pl.id}`, { at: Date.now() + 1e12, data });
+  setData(pl, data);
 }
 
-function openSettings() {
+const onSettings = () => S.mode === 'sheet' && $('sheet').dataset.view === 'playlists';
+
+/** "Stored in your account", or what stands in the way of that. */
+function paintSaved() {
+  const box = S.mode === 'sheet' && $('saved');
+  if (!box) return;
+  const e = account.saveError;
+  box.classList.toggle('bad', Boolean(e));
+  box.textContent = !account.current()
+    ? ''
+    : !e
+      ? '✓ Stored in your account'
+      : e.status === 423
+        ? 'Your key vault is locked, so changes wait on this device. Unlock it in Account.'
+        : `Not in your account yet (${e.message}). We keep trying.`;
+}
+
+/** One line about a playlist: what it is, how much is in it, until when. */
+function playlistFacts(p) {
+  if (S.trouble.has(p.id)) return `<span class="bad">Did not load: ${esc(S.trouble.get(p.id))}</span>`;
+  const set = S.sets.get(p.id);
+  const kind = { saved: 'this computer', text: 'file, this device only', xtream: 'Xtream', m3u: 'M3U' }[p.source.type];
+  let host = '';
+  try {
+    host = new URL(p.source.url || p.source.server).hostname;
+  } catch {}
+  const acct = set?.data.account;
+  return [
+    kind,
+    host,
+    set ? `${set.live.length.toLocaleString()} channels` : 'loading…',
+    acct?.status,
+    acct?.expiresAt && `expires ${new Date(acct.expiresAt).toLocaleDateString()}`,
+    acct?.maxConnections && `${acct.activeConnections}/${acct.maxConnections} connections`,
+  ]
+    .filter(Boolean)
+    .map(esc)
+    .join(' · ');
+}
+
+/** `keep`: only the rows changed, so the remote stays on the button it was on. */
+function openSettings({ keep = false } = {}) {
+  const at = document.activeElement;
+  const held = keep && at?.dataset?.a ? [at.closest('.pl')?.dataset.id, at.dataset.a] : null;
+  const rows = S.playlists
+    .map(
+      (p) => `<div class="pl" data-id="${esc(p.id)}">
+      <div class="pl-text"><span class="nm">${esc(p.name)}</span><span class="ty">${playlistFacts(p)}</span></div>
+      <div class="pl-acts"><button class="btn" data-a="use">Watch</button>${p.source.type === 'saved' ? '' : '<button class="btn" data-a="edit">Edit</button>'}<button class="btn" data-a="refresh">Refresh</button>${p.source.type === 'saved' ? '' : '<button class="btn" data-a="remove">Remove</button>'}</div></div>`,
+    )
+    .join('');
+  if (keep) {
+    // Mid-question ("Really remove?") or mid-refresh, the row stays as it is.
+    if ($('sheet').querySelector('.pl [data-busy]')) return;
+    $('pls').innerHTML = rows;
+    if (held)
+      [...$('pls').querySelectorAll('.pl')]
+        .find((x) => x.dataset.id === held[0])
+        ?.querySelector(`[data-a="${held[1]}"]`)
+        ?.focus();
+    return;
+  }
   closeAll();
   S.mode = 'sheet';
   $('sheet').dataset.screen = 'settings';
+  $('sheet').dataset.view = 'playlists';
   // The only screen that carries the ad (never the home/setup screen).
   $('sheet').dataset.ad = '1';
   syncNav();
   const sheet = $('sheet');
   sheet.hidden = false;
-  const rows = S.playlists
-    .map(
-      (
-        p,
-      ) => `<div class="pl${p.id === S.pl?.id ? ' cur' : ''}" data-id="${esc(p.id)}"><span class="nm">${esc(p.name)}</span><span class="ty">${p.source.type === 'saved' ? 'this computer' : esc(p.source.type)}</span>
-      ${p.id === S.pl?.id ? '' : '<button class="btn" data-a="use">Watch</button>'}<button class="btn" data-a="refresh">Refresh</button>${p.source.type === 'saved' ? '' : '<button class="btn" data-a="remove">Remove</button>'}</div>`,
-    )
-    .join('');
-  const acct = S.data?.account;
   sheet.innerHTML = `<div class="card">
     <h1><img src="/icon.svg" alt="">Settings</h1>
-    <h2>Playlists</h2>${rows || '<p class="sub">None yet.</p>'}
+    <h2>Playlists</h2><div id="pls">${rows || '<p class="sub">None yet.</p>'}</div>
+    <p class="sub saved" id="saved"></p>
     <div class="actions"><button class="btn primary" id="s-add">Add playlist</button><button class="btn" id="s-close">Close</button></div>
-    ${acct ? `<h2>Account</h2><p class="sub">${esc(acct.status || '')}${acct.expiresAt ? ` · expires ${new Date(acct.expiresAt).toLocaleDateString()}` : ''}${acct.maxConnections ? ` · ${acct.activeConnections}/${acct.maxConnections} connections` : ''}</p>` : ''}
     ${S.playing ? `<h2>Now playing</h2><p class="sub">${esc(S.playing.name)} · <button class="btn" id="s-copy">Copy stream URL</button></p>` : ''}
     <h2>Remote and keyboard</h2>
-    <p class="sub">↑ ↓ change channel · OK channel list · Space play/pause · + − volume · ◀ groups · G guide · ☆ or F favorite · 0–9 channel number · ⌫ last channel · / or ↑ from the top row: filter, and the guide’s ☆ Favorites only · M mute · Esc back</p>
+    <p class="sub">↑ ↓ change channel · OK channel list · Space play/pause · + − volume · ◀ groups · G guide · ☆ or F favorite · 0–9 channel number · ⌫ last channel · / or ↑ from the top row: filter, the playlist picker, and the guide’s ☆ Favorites only · M mute · Esc back</p>
     <p class="note">hdtilt ${esc(api.serverInfo.version)} · open source, MIT · <a href="https://github.com/profullstack/hdtilt.com" target="_blank" rel="noopener">source</a> · CLI, TUI, MCP and API included</p>
   </div>`;
   dockFooter();
+  paintSaved();
   $('s-add').onclick = () => go('/settings/add');
   $('s-close').onclick = () => back();
   $('s-copy')?.addEventListener('click', () => navigator.clipboard?.writeText(S.playing.url));
-  sheet.querySelectorAll('.pl .btn').forEach((b) => {
-    b.onclick = async () => {
-      const pl = S.playlists.find((p) => p.id === b.closest('.pl').dataset.id);
-      if (b.dataset.a === 'use') {
-        await usePlaylist(pl);
-        go(watchPath(), { replace: true });
-      } else if (b.dataset.a === 'refresh') {
-        b.textContent = '…';
-        try {
-          if (pl.source.type === 'text') throw new Error('re-add a file to refresh it');
-          await loadFresh(pl);
-          b.textContent = 'Done';
-        } catch (e) {
-          b.textContent = 'Failed';
-          b.title = e.message;
-        }
-      } else if (b.dataset.a === 'remove' && confirm(`Remove ${pl.name}?`)) {
-        S.playlists = S.playlists.filter((p) => p !== pl);
-        store.prefs.write('deletedPlaylists', [...new Set([...store.prefs.read('deletedPlaylists', []), pl.id])]);
-        account.changed();
-        await store.set(
-          'playlists',
-          S.playlists.filter((p) => p.source.type !== 'saved'),
-        );
-        for (const k of ['ch', 'fav', 'pin', 'recent']) await store.del(`${k}:${pl.id}`);
-        if (S.pl?.id === pl.id) {
-          S.attached?.destroy();
-          S.pl = null;
-          S.playing = null;
-          if (S.playlists[0]) return usePlaylist(S.playlists[0]);
-          return openSetup();
-        }
-        openSettings();
-      }
-    };
-  });
+  $('pls').onclick = (e) => {
+    const b = e.target.closest('[data-a]');
+    const pl = b && S.playlists.find((p) => p.id === b.closest('.pl').dataset.id);
+    if (pl) playlistAction(pl, b);
+  };
+}
+
+async function playlistAction(pl, b) {
+  const act = b.dataset.a;
+  if (act === 'edit') return go(`/settings/edit/${encodeURIComponent(pl.id)}`);
+  if (act === 'use') {
+    // Watch this one: the lists show it alone until "All" is picked again.
+    if (S.playlists.length > 1) setScope(pl.id);
+    S.trouble.delete(pl.id);
+    await usePlaylist(pl);
+    if (S.sets.has(pl.id)) go(watchPath(), { replace: true });
+    return;
+  }
+  if (act === 'refresh') {
+    b.dataset.busy = '1';
+    b.textContent = '…';
+    let why = '';
+    try {
+      if (pl.source.type === 'text') throw new Error('Edit it and choose the file again to refresh it');
+      await loadFresh(pl);
+    } catch (e) {
+      why = e.message || String(e);
+      if (!S.sets.has(pl.id)) S.trouble.set(pl.id, why);
+    }
+    delete b.dataset.busy;
+    toast(why ? `${pl.name}: ${why}` : `${pl.name} is up to date`);
+    if (onSettings()) openSettings({ keep: true });
+    return;
+  }
+  // Remove asks once more, in place: TV browsers swallow confirm().
+  if (!b.dataset.busy) {
+    b.dataset.busy = '1';
+    b.textContent = 'Really remove?';
+    b.classList.add('danger');
+    setTimeout(() => {
+      if (!b.isConnected) return;
+      delete b.dataset.busy;
+      b.textContent = 'Remove';
+      b.classList.remove('danger');
+    }, 5000);
+    return;
+  }
+  delete b.dataset.busy;
+  store.prefs.write('deletedPlaylists', [...new Set([...(store.prefs.read('deletedPlaylists', null) || []), pl.id])]);
+  await dropPlaylist(pl.id);
+  const saved = await account.saveLibrary().then(
+    () => true,
+    () => false,
+  );
+  toast(saved ? `${pl.name} removed` : `${pl.name} removed here; your account follows as soon as we reach it.`);
+  if (!S.playlists.length) return go('/settings/add', { replace: true });
+  if (onSettings()) openSettings({ keep: true });
+}
+
+/** Everything this device has of a playlist, gone; what was playing from it stops. */
+async function dropPlaylist(id) {
+  S.playlists = S.playlists.filter((p) => p.id !== id);
+  await savePlaylists();
+  for (const k of [...MARKS, 'vodhist']) await store.del(`${k}:${id}`);
+  S.sets.delete(id);
+  S.trouble.delete(id);
+  forgetGuide(id);
+  if (S.scope === id) setScope(EVERY);
+  if (S.previous?.pl === id) S.previous = null;
+  if (S.playing?.pl === id || S.vod?.plId === id) {
+    S.current = null;
+    S.attached?.destroy();
+    S.attached = null;
+    $('video').removeAttribute('src');
+    S.playing = null;
+    S.vod = null;
+    S.catchup = null;
+  }
+  await loadMarks();
+  if (S.pl?.id === id) {
+    S.pl = firstPlaylist();
+    if (S.pl) store.prefs.write('current', S.pl.id);
+  }
+  buildGroups();
 }
 
 /* ---------------------------------------------------------------- home */
@@ -1821,15 +2299,14 @@ function loadInBackground(pl = null) {
   Object.assign(HOME, { pl, error: null, retry: 0 });
   const run = (async () => {
     if (!pl) {
-      // A locked vault (423) pauses sync, it does not stop the app: the device
-      // keeps playing its own copy and Account says how to unlock.
+      // A locked vault (423) does not stop the app: the device keeps playing its
+      // own copy and Account says how to unlock.
       if (account.current())
-        await retrying(() => account.syncNow()).catch((e) => {
+        await retrying(() => account.refreshLibrary()).catch((e) => {
           if (e.status !== 423) throw e;
-          toast('Sync paused: unlock your key vault in Account');
+          toast('Your key vault is locked: unlock it in Account to get your playlists');
         });
-      const cur = store.prefs.read('current', null);
-      pl = S.playlists.find((p) => p.id === cur) || S.playlists[0];
+      pl = firstPlaylist();
       if (!pl) return;
       HOME.pl = pl;
       refreshHome();
@@ -1856,7 +2333,7 @@ function openHome() {
     HOME.error = null;
     return go(signInPath(), { replace: true });
   }
-  const ready = Boolean(S.pl && S.data && !HOME.loading);
+  const ready = Boolean(S.pl && S.sets.size && !HOME.loading);
   if (!ready && !HOME.loading && !HOME.error) {
     if (!S.playlists.length && !account.current()) return go('/settings/add', { replace: true });
     loadInBackground(S.pl || null);
@@ -1868,7 +2345,7 @@ function openHome() {
   const last = ready ? lastChannel() : null;
   let status;
   if (ready)
-    status = `<strong>${esc(S.pl.name)}</strong> · ${S.live.length.toLocaleString()} channels · ${S.favs.size} favorite${S.favs.size === 1 ? '' : 's'}`;
+    status = `<strong>${esc(S.scope === EVERY ? S.playlists.map((p) => p.name).join(' + ') : plName(S.scope))}</strong> · ${S.live.length.toLocaleString()} channels · ${favCount()} favorite${favCount() === 1 ? '' : 's'}`;
   else if (HOME.error)
     status = `<strong>Could not load ${esc(pl?.name || 'your playlists')}</strong> ${esc(HOME.error.message)}`;
   else
@@ -1957,6 +2434,7 @@ function sheet(screen, html) {
   S.mode = 'sheet';
   const sh = $('sheet');
   sh.dataset.screen = screen;
+  delete sh.dataset.view;
   delete sh.dataset.ad;
   sh.hidden = false;
   sh.innerHTML = `<div class="card">${html}</div>`;
@@ -2079,17 +2557,18 @@ function openAccount({ tab = 'in', after = null, note = '' } = {}) {
       'account',
       `<h1><img src="/icon.svg" alt="">${esc(u.username || 'Account')}</h1>
       <p class="sub">${esc(u.email || 'Signed in with CoinPay')}</p>
-      <p class="sub">Your playlists, favorites and recent channels follow you to every device you sign in on, including <code>hdtilt tui</code> after <code>hdtilt login</code>.</p>
-      <div class="actions"><button class="btn primary" id="a-sync">Sync now</button><button class="btn" id="a-out">Sign out</button><button class="btn" id="a-close">Close</button></div>
+      <p class="sub">Your playlists, favorites and recent channels are stored in your account, so they are there wherever you sign in, including <code>hdtilt tui</code> after <code>hdtilt login</code>.</p>
+      <p class="sub saved" id="saved"></p>
+      <div class="actions"><button class="btn primary" id="a-pl">Playlists</button><button class="btn" id="a-out">Sign out</button><button class="btn" id="a-close">Close</button></div>
       <div class="err" id="a-err"></div>
-      <h2>Key vault</h2>
-      <p class="sub">Your library holds your provider logins, so it is sealed with a passphrase only you know. Sync works while the vault is unlocked; our server forgets the key on every restart. ${esc(account.LOST_PASSPHRASE)}</p>
+      <details id="vault"><summary>Key vault (advanced)</summary>
+      <p class="sub">Your playlists are encrypted on our server and open whenever you sign in. A key vault locks them with a passphrase only you know instead: then nothing can be read or saved until you unlock it, and our server forgets the key on every restart. ${esc(account.LOST_PASSPHRASE)}</p>
       <div id="v-state" class="sub">Checking…</div>
       <form id="vf"><input class="field" type="password" name="pass" autocomplete="current-password" placeholder="Passphrase (10+ characters)">
       <label class="sub"><input type="checkbox" name="recovery"> That is my recovery key</label>
       <select class="field" name="ttl"><option value="1h">Stay unlocked 1 hour</option><option value="8h" selected>8 hours</option><option value="1d">1 day</option><option value="7d">7 days</option></select>
       <div class="actions"><button class="btn primary" type="submit" id="v-go">Unlock</button><button class="btn" type="button" id="v-lock">Lock now</button></div>
-      <div class="err" id="v-err"></div></form>
+      <div class="err" id="v-err"></div></form></details>
       ${api.serverInfo.coinpay ? '<h2>CoinPay</h2><div id="cp-row" class="sub">Checking…</div><div class="err" id="cp-err"></div>' : ''}
       <form id="pf">${profileFields({}, true)}<div class="err" id="p-err"></div>
       <div class="actions"><button class="btn" type="submit">Save profile</button></div></form>`,
@@ -2116,12 +2595,13 @@ function openAccount({ tab = 'in', after = null, note = '' } = {}) {
         .vaultStatus()
         .then((v) => {
           vf.dataset.exists = v.exists ? '1' : '';
+          if (v.exists) $('vault').open = true;
           $('v-go').textContent = v.exists ? 'Unlock' : 'Create vault';
           $('v-state').textContent = !v.exists
-            ? 'No vault yet: choose a passphrase to create one.'
+            ? 'You do not have one, and do not need one.'
             : v.unlocked
               ? `Unlocked until ${new Date(v.expiresAt).toLocaleString()}.`
-              : 'Locked: unlock to sync.';
+              : 'Locked: unlock to read and save your playlists.';
         })
         .catch(() => ($('v-state').textContent = ''));
     vaultState();
@@ -2143,7 +2623,7 @@ function openAccount({ tab = 'in', after = null, note = '' } = {}) {
           $('v-err').textContent = `Recovery key (shown once, save it now): ${recoveryKey}`;
         }
         vf.elements.pass.value = '';
-        await account.syncNow().catch(() => {});
+        await account.refreshLibrary().catch(() => {});
       })
         .then(() => (toast('Vault unlocked'), vaultState()))
         .catch((x) => ($('v-err').textContent = x.message));
@@ -2152,11 +2632,11 @@ function openAccount({ tab = 'in', after = null, note = '' } = {}) {
       busy(e.target, 'Locking…', () => account.lockVault())
         .then(() => (toast('Vault locked'), vaultState()))
         .catch((x) => ($('v-err').textContent = x.message));
-    sh.querySelector('#a-sync').onclick = (e) =>
-      busy(e.target, 'Syncing…', () => account.syncNow())
-        .then(() => toast('Synced'))
-        .catch((x) => ($('a-err').textContent = x.message));
+    paintSaved();
+    sh.querySelector('#a-pl').onclick = () => go('/settings');
     sh.querySelector('#a-out').onclick = async () => {
+      // Signing out forgets this device's copy, so what is not saved yet goes first.
+      await account.saveLibrary().catch(() => {});
       await account.signOut();
       await forgetDevice();
       toast('Signed out');
@@ -2213,11 +2693,11 @@ function openAccount({ tab = 'in', after = null, note = '' } = {}) {
       await busy(btn, 'Signing in…', () => account.signIn($('a-login').value.trim(), $('a-pass').value));
       toast(`Signed in as ${account.current().username || account.current().email}`);
       if (after) {
-        await account.syncNow().catch(() => {});
+        await account.refreshLibrary().catch(() => {});
         return after();
       }
       if (S.pl) {
-        account.syncNow().catch(() => {});
+        account.refreshLibrary().catch(() => {});
         return go(watchPath(), { replace: true });
       }
       // The library and the playlist load behind the home screen, not in front of it.
@@ -2361,13 +2841,15 @@ async function forgetDevice() {
   $('video').removeAttribute('src');
   for (const out of leaving.values()) clearTimeout(out.timer);
   leaving.clear();
-  for (const p of S.playlists) for (const k of ['ch', 'fav', 'pin', 'recent']) await store.del(`${k}:${p.id}`);
+  for (const p of S.playlists) for (const k of MARKS) await store.del(`${k}:${p.id}`);
   await store.del('playlists');
-  for (const k of ['current', 'deletedPlaylists', 'libraryVersion']) store.prefs.write(k, null);
+  await store.del('recentOrder');
+  await account.forgetLibrary();
+  for (const k of ['current', 'deletedPlaylists', 'scope']) store.prefs.write(k, null);
   Object.assign(S, {
     playlists: [],
     pl: null,
-    data: null,
+    scope: EVERY,
     live: [],
     playing: null,
     previous: null,
@@ -2376,6 +2858,9 @@ async function forgetDevice() {
     recent: [],
   });
   S.byId = new Map();
+  S.sets.clear();
+  S.trouble.clear();
+  V.plId = null;
   hideChrome();
 }
 
@@ -2390,7 +2875,7 @@ async function handleRoute() {
       const u = await account.verify(q.token);
       // The library and the playlist load while this screen is read.
       if (!S.pl) loadInBackground();
-      else account.syncNow().catch(() => {});
+      else account.refreshLibrary().catch(() => {});
       history.replaceState({ depth: 0 }, '', '/account');
       const sh = sheet(
         'account',
@@ -2439,7 +2924,7 @@ async function handleRoute() {
       const r = await account.finishCoinpay(q.code);
       toast(`Signed in as ${r.user.username || r.user.email}`);
       if (!S.pl) loadInBackground();
-      else account.syncNow().catch(() => {});
+      else account.refreshLibrary().catch(() => {});
       const next = r.next?.startsWith('/') && !r.next.startsWith('//') ? r.next : '/home';
       history.replaceState({ depth: 0 }, '', next);
       if (next.startsWith('/oauth/authorize'))
@@ -2464,46 +2949,72 @@ async function handleRoute() {
   return false;
 }
 
-/** Everything that syncs, gathered from this device. */
+/** What the account stores, gathered from this device's copy. */
 async function collectLibrary() {
+  // A file is too big for the account, and the CLI's own list is not ours to send.
   const playlists = S.playlists.filter((p) => p.source.type !== 'saved' && p.source.type !== 'text');
-  const favorites = {};
-  const pins = {};
-  const recent = {};
+  const lib = { favorites: {}, pins: {}, recent: {} };
   for (const p of playlists) {
-    favorites[p.id] = p.id === S.pl?.id ? [...S.favs] : await store.get(`fav:${p.id}`, []);
-    pins[p.id] = p.id === S.pl?.id ? S.pins : await store.get(`pin:${p.id}`, []);
-    recent[p.id] = p.id === S.pl?.id ? S.recent : await store.get(`recent:${p.id}`, []);
+    lib.favorites[p.id] = await store.get(`fav:${p.id}`, []);
+    lib.pins[p.id] = await store.get(`pin:${p.id}`, []);
+    lib.recent[p.id] = (await store.get(`recent:${p.id}`, [])).slice(0, 40);
   }
   return {
     playlists: playlists.map(({ id, name, source }) => ({ id, name, source })),
-    favorites,
-    pins,
-    recent,
-    deleted: store.prefs.read('deletedPlaylists', []),
+    ...lib,
+    deleted: store.prefs.read('deletedPlaylists', null) || [],
   };
 }
 
-/** Fold the account's copy into this device. */
-async function mergeLibrary(remote) {
-  const merged = account.mergeLibraries(await collectLibrary(), remote);
+/** Fold the account's copy into this device's (`base`: the account's copy as last seen here). */
+async function mergeLibrary(remote, base) {
+  const before = S.playlists;
+  const at = markEdits;
+  const mine = await collectLibrary();
+  // Something was changed here while that was being gathered: start over.
+  if (before !== S.playlists || at !== markEdits) return mergeLibrary(remote, base);
+  const merged = account.mergeLibraries(mine, remote, base);
   store.prefs.write('deletedPlaylists', merged.deleted);
-  const local = S.playlists.filter((p) => p.source.type === 'saved' || p.source.type === 'text');
-  S.playlists = [...merged.playlists, ...local];
-  await store.set(
-    'playlists',
-    S.playlists.filter((p) => p.source.type !== 'saved'),
-  );
-  for (const [id, list] of Object.entries(merged.favorites)) await store.set(`fav:${id}`, list);
-  for (const [id, list] of Object.entries(merged.pins)) await store.set(`pin:${id}`, list);
-  for (const [id, list] of Object.entries(merged.recent)) await store.set(`recent:${id}`, list);
-  if (S.pl) {
-    S.favs = new Set(merged.favorites[S.pl.id] || [...S.favs]);
-    S.pins = merged.pins[S.pl.id] || S.pins;
-    S.recent = merged.recent[S.pl.id] || S.recent;
-    buildGroups();
+  const kept = new Set(merged.playlists.map((p) => p.id));
+  const local = before.filter((p) => p.source.type === 'saved' || p.source.type === 'text');
+  const gone = before.filter((p) => !kept.has(p.id) && !local.includes(p));
+  S.playlists = [
+    ...merged.playlists.map((p) => {
+      const old = before.find((x) => x.id === p.id);
+      // The same object while nothing changed: loads under way hold on to it.
+      return old && old.name === p.name && JSON.stringify(old.source) === JSON.stringify(p.source) ? old : p;
+    }),
+    ...local,
+  ];
+  // Issued together, so that a star pressed from here on is written after them.
+  const writes = [savePlaylists()];
+  for (const [key, kind] of Object.entries({ favorites: 'fav', pins: 'pin', recent: 'recent' }))
+    for (const [id, list] of Object.entries(merged[key])) writes.push(store.set(`${kind}:${id}`, list));
+  await Promise.all(writes);
+  for (const p of gone) await dropPlaylist(p.id);
+  for (const p of S.playlists) {
+    const old = before.find((x) => x.id === p.id);
+    if (!old || old === p) continue;
+    if (S.pl?.id === p.id) S.pl = p;
+    if (JSON.stringify(old.source) === JSON.stringify(p.source)) continue;
+    // Another address or login: what was loaded from the old one is stale.
+    await store.del(`ch:${p.id}`);
+    S.sets.delete(p.id);
+    S.trouble.delete(p.id);
   }
+  if (!S.pl) return;
+  await loadMarks();
+  listsChanged();
+  loadOthers();
 }
+
+// The account may have changed on another device: look when this one comes
+// back into view, and every minute while it is.
+const lookAgain = () =>
+  document.visibilityState === 'visible' && account.current() && account.refreshLibrary().catch(() => {});
+document.addEventListener('visibilitychange', lookAgain);
+addEventListener('online', lookAgain);
+setInterval(lookAgain, 60_000);
 
 /* ---------------------------------------------------------------- routes */
 // Every view has an address. Going somewhere pushes one, Back (browser or
@@ -2512,7 +3023,7 @@ async function mergeLibrary(remote) {
 //   /  /watch/:channel        the picture
 //   /channels[/:group][?q=]   channel list, filtered  /favorites  /recent  (/search redirects)
 //   /guide                    TV guide
-//   /settings  /settings/add  playlists
+//   /settings  /settings/add  /settings/edit/:id  playlists
 //   /account  /account/signup  /account/forgot
 //   /verify  /reset  /oauth/authorize  /oauth/cli  /link   (reached from outside)
 
@@ -2621,7 +3132,14 @@ function render(full) {
         : store.prefs.read('guideFavs', false) || (S.mode === 'list' && S.group === FAV);
       return openGuide();
     case 'settings':
-      return arg === 'add' ? openSetup(!S.playlists.length) : openSettings();
+      if (arg === 'add') return openSetup(!S.playlists.length);
+      if (arg === 'edit') {
+        const id = u.pathname.split('/').filter(Boolean).map(decodeURIComponent)[2];
+        const pl = S.playlists.find((p) => p.id === id && p.source.type !== 'saved');
+        return pl ? openSetup(false, pl) : go('/settings', { replace: true });
+      }
+      account.refreshLibrary().catch(() => {});
+      return openSettings();
     case 'account': {
       const said = COINPAY_LINK_SAYS[u.searchParams.get('coinpay')];
       if (said) {
@@ -2822,7 +3340,9 @@ function numberKey(d) {
     const n = Number(digits);
     digits = '';
     box.hidden = true;
-    const ch = S.live.find((c) => c.chno === n) || S.live[n - 1];
+    // Two providers can number their channels alike: the one being watched goes first.
+    const mine = S.live.filter((c) => c.pl === S.playing?.pl);
+    const ch = mine.find((c) => c.chno === n) || S.live.find((c) => c.chno === n) || S.live[n - 1];
     if (ch) play(ch);
   }, 1300);
 }
@@ -2852,6 +3372,7 @@ addEventListener('keydown', (e) => {
     }
     return;
   }
+  if (e.target.closest?.('.pl-pick')) return pickerKey(e);
   const typing = e.target instanceof HTMLInputElement;
   const k = e.key;
   const back = k === 'Escape' || k === 'GoBack' || k === 'BrowserBack' || (BACK_CODES.has(e.keyCode) && !typing);
@@ -2864,7 +3385,7 @@ addEventListener('keydown', (e) => {
     else if (k === 'ArrowRight') $('gq').focus();
     else if (k === 'ArrowUp') {
       e.target.blur();
-      focusNav();
+      aboveFilter();
     } else return;
     e.preventDefault();
     return;
@@ -2875,7 +3396,7 @@ addEventListener('keydown', (e) => {
       e.preventDefault();
     } else if (k === 'ArrowUp') {
       e.target.blur();
-      focusNav();
+      aboveFilter();
       e.preventDefault();
     } else if (k === 'ArrowLeft' && e.target.selectionStart === 0 && e.target.selectionEnd === 0) {
       $('gfav').focus();
@@ -2898,7 +3419,7 @@ addEventListener('keydown', (e) => {
       e.preventDefault();
     } else if (k === 'ArrowUp') {
       e.target.blur();
-      focusNav();
+      aboveFilter();
       e.preventDefault();
     } else if (back) {
       // Esc clears the box; a second Esc leaves the screen.
@@ -2919,7 +3440,7 @@ addEventListener('keydown', (e) => {
       e.preventDefault();
     } else if (k === 'ArrowUp') {
       e.target.blur();
-      focusNav();
+      aboveFilter();
       e.preventDefault();
     } else if (back) {
       // Esc in the filter clears it; a second Esc leaves the list.
