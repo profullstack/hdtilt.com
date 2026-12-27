@@ -751,6 +751,7 @@ label {
 }
 .pl {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 0.6rem;
   padding: 0.7rem 0.8rem;
@@ -758,20 +759,86 @@ label {
   background: rgba(255, 255, 255, 0.04);
   margin-bottom: 0.4rem;
 }
+.pl-text {
+  flex: 1 1 14rem;
+  min-width: 0;
+}
 .pl .nm {
-  flex: 1;
+  display: block;
   font-weight: 600;
 }
 .pl .ty {
   color: var(--dim);
   font-size: 0.8rem;
+  overflow-wrap: anywhere;
 }
-.pl.cur {
-  box-shadow: inset 0 0 0 2px var(--accent);
+.pl-acts {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.4rem;
 }
 .pl .btn {
   padding: 0.4rem 0.7rem;
   font-size: 0.85rem;
+}
+.pl .btn.danger {
+  background: #dc2626;
+  color: #fff;
+}
+.pl .bad,
+.saved.bad {
+  color: #fca5a5;
+}
+#vault summary {
+  cursor: pointer;
+  margin: 1.2rem 0 0.4rem;
+  font-weight: 600;
+}
+
+/* ---- playlist picker, and whose channel a row is --------------------------- */
+.pick-slot:empty {
+  display: none;
+}
+.list-head .pick-slot {
+  width: 100%;
+}
+.guide > .pick-slot {
+  padding: 0 1.8rem 0.6rem;
+}
+.pl-pick {
+  display: flex;
+  gap: 0.4rem;
+  overflow-x: auto;
+  scrollbar-width: none;
+  /* room for the focus ring, which overflow would cut */
+  padding: 5px;
+  margin: -5px;
+}
+.pl-pick .chip.cur {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: var(--accent-ink);
+  font-weight: 700;
+}
+.pl-pick .chip.bad:not(.cur) {
+  color: #fca5a5;
+}
+.prov {
+  display: inline-block;
+  max-width: 10rem;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  vertical-align: bottom;
+  color: var(--accent);
+  font-size: 0.75rem;
+  font-weight: 500;
+  margin-right: 0.5rem;
+}
+.g-ch .prov {
+  display: block;
+  max-width: 100%;
+  margin: 0;
 }
 
 @media (max-width: 700px) {
@@ -933,7 +1000,13 @@ label {
 
 /* ---- guide filter ---------------------------------------------------------- */
 .guide {
-  grid-template-rows: auto auto 1fr;
+  grid-template-rows: auto auto auto 1fr;
+}
+.guide > .guide-grid {
+  grid-row: 4;
+}
+.guide > .guide-bar {
+  grid-row: 3;
 }
 .guide-bar {
   padding: 0 1.8rem 0.7rem;
@@ -951,6 +1024,9 @@ label {
 }
 @media (max-width: 700px) {
   .guide-bar {
+    padding: 0 16px 0.6rem;
+  }
+  .guide > .pick-slot {
     padding: 0 16px 0.6rem;
   }
 }
@@ -1583,6 +1659,19 @@ body.nav-on #sheet[data-ad]:not([hidden]) ~ .ad-dock {
   font-size: 0.82rem;
   line-height: 1.3;
   color: var(--text);
+}
+/* The app starts under the bar: on top of it, the bar hid the whole nav. */
+.promo-4k {
+  height: calc(39px + env(safe-area-inset-top));
+}
+.promo-4k:not([hidden]) ~ #app {
+  top: calc(39px + env(safe-area-inset-top));
+}
+:root:fullscreen .promo-4k {
+  display: none;
+}
+:root:fullscreen .promo-4k ~ #app {
+  top: 0;
 }
 .promo-4k-link {
   display: flex;

@@ -7,6 +7,7 @@
 
 import { createTokenStore, getAccessToken, login, logout } from '@profullstack/auth-system/cli';
 import { readConfig, writeConfig } from '../core/config.js';
+import { mergeIds } from '../core/library.js';
 
 export const CLIENT_ID = 'hdtilt-cli';
 export const issuer = () => (process.env.HDTILT_ISSUER || 'https://hdtilt.com').replace(/\/$/, '');
@@ -61,7 +62,7 @@ const slug = (s) =>
     .replace(/[^a-z0-9]+/g, '-')
     .replace(/^-|-$/g, '') || 'playlist';
 
-function toLibrary(cfg) {
+function toLibrary(cfg, names = {}) {
   const ids = cfg.libraryIds || {};
   const playlists = [];
   const favorites = {};
@@ -70,7 +71,7 @@ function toLibrary(cfg) {
     if (source.type === 'text') continue;
     const id = ids[name] || `cli-${slug(name)}`;
     ids[name] = id;
-    playlists.push({ id, name, source });
+    playlists.push({ id, name: names[id] || name, source });
     favorites[id] = cfg.favorites[name] || [];
   }
   cfg.libraryIds = ids;
@@ -78,14 +79,16 @@ function toLibrary(cfg) {
 }
 
 /**
- * Pull the account's library into the config (union: nothing local is lost),
- * then push the result back. Returns what changed locally.
+ * Pull the account's library into the config, then push the result back.
+ * `syncedFavorites` is what the account had last time, so a favorite removed on
+ * one side is not brought back by the other. Returns what changed locally.
  */
 export async function sync() {
   const remote = await api('/api/library');
   const cfg = await readConfig();
   cfg.libraryIds ||= {};
   let added = 0;
+  const names = {}; // the account's own names: a rename there is not undone from here
   const nameFor = Object.fromEntries(Object.entries(cfg.libraryIds).map(([n, id]) => [id, n]));
   const deleted = new Set([...(remote.data?.deleted || []), ...(cfg.deletedIds || [])]);
   for (const p of remote.data?.playlists || []) {
@@ -97,11 +100,24 @@ export async function sync() {
     if (!cfg.playlists[name]) added++;
     cfg.playlists[name] = p.source;
     cfg.libraryIds[name] = p.id;
-    const favs = remote.data.favorites?.[p.id] || [];
-    cfg.favorites[name] = [...new Set([...(cfg.favorites[name] || []), ...favs])];
+    names[p.id] = p.name;
+    cfg.favorites[name] = mergeIds(
+      cfg.favorites[name] || [],
+      remote.data.favorites?.[p.id] || [],
+      cfg.syncedFavorites?.[p.id],
+    );
+  }
+  // Removed on another device: gone here too.
+  for (const id of remote.data?.deleted || []) {
+    const name = nameFor[id];
+    if (!name || !cfg.playlists[name]) continue;
+    delete cfg.playlists[name];
+    delete cfg.favorites[name];
+    delete cfg.libraryIds[name];
+    if (cfg.current === name) delete cfg.current;
   }
   cfg.current ??= Object.keys(cfg.playlists)[0];
-  const lib = toLibrary(cfg);
+  const lib = toLibrary(cfg, names);
   await writeConfig(cfg);
   const put = async (baseVersion) =>
     api('/api/library', {
@@ -117,6 +133,7 @@ export async function sync() {
     if (e.status !== 409) throw e;
     return sync(); // another device wrote between our read and write
   }
+  await writeConfig({ ...(await readConfig()), syncedFavorites: lib.favorites });
   return { added, playlists: lib.playlists.length };
 }
 

@@ -2,7 +2,10 @@
 // the library (playlists, favorites, recents) the same on every device.
 
 import { bytesToBase64, createSealer, wipe } from '@profullstack/sealed-secrets';
+import { mergeLibraries } from '../../src/core/library.js';
 import * as store from './store.js';
+
+export { mergeLibraries };
 
 let session = store.prefs.read('session', null); // { accessToken, refreshToken, user }
 const listeners = new Set();
@@ -132,75 +135,124 @@ export const authorize = (query, decision) => call('/api/oauth/authorize', { que
 /** /link: look up (no decision) or approve/deny the code a TV is showing. */
 export const linkDevice = (code, decision) => call('/api/oauth/device', { code, decision }, { auth: true });
 
-/* ------------------------------------------------------------------ sync */
+/* --------------------------------------------------------------- library */
+// The library is kept on the server; this device works on a copy. It is read
+// at start, when the page comes back into view and every minute, and a change
+// is written straight away. A change made while the server is out of reach is
+// remembered (`dirty`) and written on the next contact.
 
 let version = store.prefs.read('libraryVersion', 0);
+let owner = store.prefs.read('libraryOwner', null); // whose copy this device holds
+let dirty = store.prefs.read('libraryDirty', false);
+let edits = 0; // counts changes, to see one made while a write was under way
 let pushTimer = 0;
 let gather = null; // () => Promise<library>
-let apply = null; // (library) => Promise<void>
+let apply = null; // (remote, base) => Promise<void>
+let queue = Promise.resolve();
+
+/** Why the last read or write did not work, or null. */
+export let saveError = null;
+const savers = new Set();
+export const onSaved = (fn) => savers.add(fn);
+
+/** One read or write at a time. */
+function inTurn(fn) {
+  const run = queue.then(async () => {
+    try {
+      await fn();
+      saveError = null;
+    } catch (e) {
+      saveError = e;
+      throw e;
+    } finally {
+      for (const f of savers) f(saveError);
+    }
+  });
+  queue = run.catch(() => {});
+  return run;
+}
 
 /**
- * Wire sync to the app: `collect` builds the library from local state, `merge`
- * folds a server copy into it.
+ * Wire the library to the app: `collect` builds it from local state, `merge`
+ * folds the server's copy (and the one before it) into local state.
  */
-export function attachSync(collect, merge) {
+export function attachLibrary(collect, merge) {
   gather = collect;
   apply = merge;
 }
 
-/** Pull, merge into what this device has, push the union back. */
-export async function syncNow() {
-  if (!session || !gather) return;
+const setDirty = (on) => {
+  dirty = on;
+  store.prefs.write('libraryDirty', on);
+};
+
+async function read(tries = 0) {
   const remote = await call('/api/library', undefined, { auth: true });
-  if (remote.data) await apply(remote.data);
+  const me = current()?.id ?? current()?.email ?? null;
+  const base = await store.get('libraryBase', null);
+  const news = remote.version !== version || owner !== me || !base;
+  if (news && remote.data) await apply(remote.data, base);
+  // A first contact joins two copies, so the result has to go back.
+  const joined = news && (!base || owner !== me);
   version = remote.version;
-  await push();
+  owner = me;
+  store.prefs.write('libraryVersion', version);
+  store.prefs.write('libraryOwner', owner);
+  if (remote.data) await store.set('libraryBase', remote.data);
+  if (dirty || joined || !remote.data) await write(tries);
 }
 
-async function push() {
+async function write(tries = 0) {
+  const at = edits;
   const data = await gather();
   try {
     const r = await call('/api/library', { data, baseVersion: version }, { auth: true, method: 'PUT' });
     version = r.version;
     store.prefs.write('libraryVersion', version);
+    await store.set('libraryBase', data);
+    if (edits === at) setDirty(false);
   } catch (e) {
-    // Another device wrote first: take theirs, merge, try once more.
-    if (e.status === 409) return syncNow();
-    throw e;
+    // Another device wrote first: take theirs, merge, try again.
+    if (e.status !== 409 || tries >= 3) throw e;
+    setDirty(true);
+    await read(tries + 1);
   }
 }
 
-/** Call after any local change; writes are batched. */
+/** Bring this device up to date with the account. */
+export async function refreshLibrary() {
+  if (!session || !gather) return;
+  return inTurn(() => read());
+}
+
+/** Write what changed here now; rejects when the server did not take it. */
+export async function saveLibrary() {
+  clearTimeout(pushTimer);
+  if (!session || !gather) return;
+  setDirty(true);
+  edits++;
+  return inTurn(() => write());
+}
+
+/** Call after any small change (a favorite, a channel watched); written in a moment. */
 export function changed() {
   if (!session) return;
+  setDirty(true);
+  edits++;
   clearTimeout(pushTimer);
-  pushTimer = setTimeout(() => push().catch(() => {}), 1500);
+  pushTimer = setTimeout(() => inTurn(() => write()).catch(() => {}), 800);
 }
 
-/** Union two libraries. Playlists by id, favorites per playlist, newest recents first. */
-export function mergeLibraries(local, remote) {
-  // Deleted on any device stays deleted: a union alone would resurrect it.
-  const deleted = [...new Set([...(remote.deleted || []), ...(local.deleted || [])])];
-  const gone = new Set(deleted);
-  const byId = new Map();
-  for (const p of [...(remote.playlists || []), ...(local.playlists || [])]) if (!gone.has(p.id)) byId.set(p.id, p);
-  const favorites = { ...(remote.favorites || {}) };
-  for (const [id, list] of Object.entries(local.favorites || {})) {
-    favorites[id] = [...new Set([...(favorites[id] || []), ...list])];
-  }
-  // Moved-to-the-top favorites: the account's order first, so the last device to
-  // write decides what is on top; never one that is not a favorite.
-  const pins = { ...(remote.pins || {}) };
-  for (const [id, list] of Object.entries(local.pins || {})) pins[id] = [...new Set([...(pins[id] || []), ...list])];
-  for (const id of Object.keys(pins)) {
-    const favs = new Set(favorites[id] || []);
-    pins[id] = pins[id].filter((x) => favs.has(x));
-  }
-  const recent = { ...(remote.recent || {}) };
-  for (const [id, list] of Object.entries(local.recent || {})) {
-    recent[id] = [...new Set([...list, ...(recent[id] || [])])].slice(0, 40);
-  }
-  return { playlists: [...byId.values()], favorites, pins, recent, deleted };
+/** Signing out: this device no longer holds anybody's copy. */
+export async function forgetLibrary() {
+  clearTimeout(pushTimer);
+  await queue;
+  version = 0;
+  owner = null;
+  setDirty(false);
+  store.prefs.write('libraryVersion', 0);
+  store.prefs.write('libraryOwner', null);
+  await store.del('libraryBase');
 }
 
 /* ------------------------------------------------------------------ key vault */
