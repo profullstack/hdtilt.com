@@ -21,6 +21,7 @@ import { VERSION } from '../version.js';
 import { createAccounts } from './accounts.js';
 import { COINPAY_COOKIE } from './coinpay.js';
 import { crawlAnswer, createCrawlGate } from './crawl.js';
+import { MAX_UPLOAD } from './files.js';
 import { withFooter } from './footer.js';
 import { handleRpc } from './mcp.js';
 import { createRemuxer, hasFfmpeg } from './remux.js';
@@ -63,6 +64,12 @@ export function createApp(opts = {}) {
 
   /** fetch, routed through the SSRF guard. */
   const guardedFetch = async (url, init = {}) => {
+    // A playlist file kept in an account is ours: no need to go out and come back in.
+    const token = accounts?.files.tokenIn(url);
+    if (token) {
+      const text = await accounts.files.read(token);
+      return new Response(text ?? 'no such playlist', { status: text ? 200 : 404 });
+    }
     const headers = { 'user-agent': UPSTREAM_UA, ...(init.headers || {}) };
     const { res } = await fetchPublic(String(url), { headers, allowPrivate, signal: init.signal });
     return res;
@@ -145,7 +152,7 @@ export function createApp(opts = {}) {
     res.end(isJson ? JSON.stringify(body) : body);
   };
 
-  const readJson = (req, limit = 1 << 20) =>
+  const readRaw = (req, limit) =>
     new Promise((resolve, reject) => {
       let size = 0;
       const parts = [];
@@ -156,15 +163,18 @@ export function createApp(opts = {}) {
           req.destroy();
         } else parts.push(c);
       });
-      req.on('end', () => {
-        try {
-          resolve(parts.length ? JSON.parse(Buffer.concat(parts).toString('utf8')) : {});
-        } catch {
-          reject(new Error('body is not JSON'));
-        }
-      });
+      req.on('end', () => resolve(Buffer.concat(parts)));
       req.on('error', reject);
     });
+
+  const readJson = async (req, limit = 1 << 20) => {
+    const body = await readRaw(req, limit);
+    try {
+      return body.length ? JSON.parse(body.toString('utf8')) : {};
+    } catch {
+      throw new Error('body is not JSON');
+    }
+  };
 
   async function proxy(req, res, token) {
     let upstream;
@@ -252,6 +262,7 @@ export function createApp(opts = {}) {
       path.startsWith('/api/auth/') ||
       path === '/api/me' ||
       path === '/api/library' ||
+      path === '/api/files' ||
       path === '/api/vault' ||
       path === '/api/vault/unlock' ||
       path === '/api/vault/lock' ||
@@ -504,7 +515,7 @@ export function createApp(opts = {}) {
         res,
         e.code === 'conflict'
           ? 409
-          : e.name === 'VaultLockedError' || [400, 403, 409].includes(e.status)
+          : e.name === 'VaultLockedError' || [400, 403, 409, 413].includes(e.status)
             ? e.status
             : status,
         {
@@ -599,6 +610,11 @@ export function createApp(opts = {}) {
         return send(res, 200, await accounts.unlockVault(claims, await readJson(req)));
       }
       if (path === '/api/vault/lock' && req.method === 'POST') return send(res, 200, await accounts.lockVault(claims));
+      // A playlist file (plain or gzipped) goes in, the address it is read at comes out.
+      if (path === '/api/files') {
+        if (req.method !== 'POST') return send(res, 405, { error: 'POST' });
+        return send(res, 201, await accounts.files.add(claims.userId, await readRaw(req, MAX_UPLOAD)));
+      }
       if (req.method === 'GET') return send(res, 200, await accounts.getLibrary(claims));
       if (req.method === 'PUT') return send(res, 200, await accounts.putLibrary(claims, await readJson(req, 8 << 20)));
       return send(res, 405, { error: 'GET or PUT' });
@@ -757,7 +773,7 @@ export function createApp(opts = {}) {
   // The public pages a search engine can index: the player shell and the two legal
   // pages. Everything else is the app (client routes) or needs an account.
   const siteUrl = (process.env.SITE_URL || 'https://hdtilt.com').replace(/\/+$/, '');
-  const disallow = ['/api/', '/p/', '/hls/', '/subs/', '/oauth/', '/mcp'];
+  const disallow = ['/api/', '/p/', '/hls/', '/subs/', '/f/', '/oauth/', '/mcp'];
   const robots = () =>
     crawlGate
       ? crawlGate.robotsTxt({ disallow })
@@ -816,6 +832,17 @@ export function createApp(opts = {}) {
           path === '/oauth/device_authorization')
       )
         return await oauthEndpoint(req, res, path);
+      // A playlist file kept in an account, for whoever has its address (./files.js):
+      // the person's own TV, CLI and connected sites.
+      const file = /^\/f\/([\w-]{43})\.m3u$/.exec(path);
+      if (file && accounts && (req.method === 'GET' || req.method === 'HEAD')) {
+        const text = await accounts.files.read(file[1]);
+        if (!text) return send(res, 404, 'no such playlist');
+        return send(res, 200, req.method === 'HEAD' ? '' : text, {
+          'content-type': 'audio/x-mpegurl; charset=utf-8',
+          'x-robots-tag': 'noindex',
+        });
+      }
       if (path.startsWith('/api/')) return await api(req, res, path);
       return await staticFile(req, res, path);
     } catch (e) {

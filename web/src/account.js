@@ -243,6 +243,19 @@ export function changed() {
   pushTimer = setTimeout(() => inTurn(() => write()).catch(() => {}), 800);
 }
 
+/** Put an M3U file in the account; resolves to the address it is read at from now on. */
+export async function storeFile(text) {
+  let body = new Blob([text]);
+  // A long list packs down to a tenth, and the server takes 15 MB.
+  if (typeof CompressionStream !== 'undefined')
+    body = await new Response(body.stream().pipeThrough(new CompressionStream('gzip'))).blob();
+  const res = await authedFetch('/api/files', { method: 'POST', body });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok)
+    throw new Error(data.error || (res.status === 413 ? 'That file is too large' : `server answered ${res.status}`));
+  return data.url;
+}
+
 /** Signing out: this device no longer holds anybody's copy. */
 export async function forgetLibrary() {
   clearTimeout(pushTimer);

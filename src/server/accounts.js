@@ -26,6 +26,7 @@ import {
 import jwt from 'jsonwebtoken';
 import { createCoinpaySignIn, isCoinpayOnly, isPlaceholderEmail } from './coinpay.js';
 import { coinpayFetch } from './coinpay-ua.js';
+import { createFiles } from './files.js';
 import { createDeviceFlow, TV_CLIENT_ID } from './tv.js';
 import {
   dataKeyFor,
@@ -149,6 +150,15 @@ function postgresStore(adapter) {
         user_id TEXT NOT NULL UNIQUE,
         email TEXT,
         created_at TIMESTAMPTZ NOT NULL DEFAULT now())`);
+      // Playlists added as files (./files.js): ciphertext under a hash of the
+      // token that opens it. orphaned_at: when no playlist named it any more.
+      await adapter.query(`CREATE TABLE IF NOT EXISTS hdtilt_files (
+        id TEXT PRIMARY KEY,
+        user_id TEXT NOT NULL,
+        blob BYTEA NOT NULL,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+        orphaned_at TIMESTAMPTZ)`);
+      await adapter.query('CREATE INDEX IF NOT EXISTS hdtilt_files_user ON hdtilt_files (user_id)');
     })());
   return {
     init,
@@ -240,6 +250,35 @@ function postgresStore(adapter) {
       await init();
       await adapter.query('DELETE FROM hdtilt_coinpay_identities WHERE user_id = $1', [userId]);
     },
+    async fileUse(userId) {
+      await init();
+      const { rows } = await adapter.query(
+        'SELECT count(*)::int AS files, coalesce(sum(length(blob)), 0)::int AS bytes FROM hdtilt_files WHERE user_id = $1',
+        [userId],
+      );
+      return rows[0];
+    },
+    async putFile(id, userId, blob) {
+      await init();
+      await adapter.query('INSERT INTO hdtilt_files (id, user_id, blob) VALUES ($1, $2, $3)', [id, userId, blob]);
+    },
+    async getFile(id) {
+      await init();
+      const { rows } = await adapter.query('SELECT blob FROM hdtilt_files WHERE id = $1', [id]);
+      return rows[0] ? Buffer.from(rows[0].blob) : null;
+    },
+    async sweepFiles(userId, ids, keepMs) {
+      await init();
+      await adapter.query(
+        `UPDATE hdtilt_files SET orphaned_at = CASE WHEN id = ANY($2::text[]) THEN NULL ELSE coalesce(orphaned_at, now()) END
+         WHERE user_id = $1 AND (id = ANY($2::text[])) = (orphaned_at IS NOT NULL)`,
+        [userId, ids],
+      );
+      await adapter.query(
+        "DELETE FROM hdtilt_files WHERE user_id = $1 AND orphaned_at < now() - $2::float8 * interval '1 millisecond'",
+        [userId, keepMs],
+      );
+    },
     async legacyLibraryCount() {
       await init();
       const { rows } = await adapter.query(
@@ -254,8 +293,26 @@ export function memoryStore(adapter) {
   const libs = new Map();
   const vaults = new Map();
   const coinpay = new Map(); // sub -> { userId, email, createdAt }
+  const files = new Map(); // id -> { userId, blob, orphanedAt }
   return {
     init: async () => {},
+    async fileUse(userId) {
+      const mine = [...files.values()].filter((f) => f.userId === userId);
+      return { files: mine.length, bytes: mine.reduce((n, f) => n + f.blob.length, 0) };
+    },
+    async putFile(id, userId, blob) {
+      files.set(id, { userId, blob, orphanedAt: null });
+    },
+    async getFile(id) {
+      return files.get(id)?.blob || null;
+    },
+    async sweepFiles(userId, ids, keepMs) {
+      for (const [id, f] of files) {
+        if (f.userId !== userId) continue;
+        f.orphanedAt = ids.includes(id) ? null : (f.orphanedAt ?? Date.now());
+        if (f.orphanedAt && f.orphanedAt < Date.now() - keepMs) files.delete(id);
+      }
+    },
     async emailForUsername(username) {
       const all = adapter.users ? [...adapter.users.values()] : [];
       const u = all.find((x) => x.profile?.username?.toLowerCase() === username.toLowerCase());
@@ -357,6 +414,7 @@ export function createAccounts(opts = {}) {
     (env.DATABASE_URL ? new PostgresAdapter({ connectionString: env.DATABASE_URL }) : new MemoryAdapter());
   // `opts.store` lets a test hand in a pre-filled store (legacy rows).
   const store = opts.store || (adapter instanceof PostgresAdapter ? postgresStore(adapter) : memoryStore(adapter));
+  const files = createFiles({ store, site });
   // Profiles ride the same pg pool; with no database, an in-memory SQLite.
   let profilesReady = null;
   const profileStore = () =>
@@ -678,6 +736,8 @@ export function createAccounts(opts = {}) {
       if (!u) throw new Error('No such account');
       return publicUser(u);
     },
+    /** Playlists added as files (./files.js). */
+    files,
     async getLibrary(claims) {
       const row = await store.getLibrary(claims.userId);
       if (!row) return { data: null, version: 0 };
@@ -705,6 +765,8 @@ export function createAccounts(opts = {}) {
         err.code = 'conflict';
         throw err;
       }
+      // Saved is saved: tidying up after it may fail without saying so to anyone.
+      await files.sweep(claims.userId, data).catch((e) => console.error(`hdtilt: file sweep: ${e.message}`));
       return r;
     },
 
